@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+from sklearn.model_selection import train_test_split
 
 
 MISSING_COLS = ["distance_km", "prep_time_min", "rider_load", "weather"]
@@ -110,3 +111,79 @@ def assert_clean(df):
 
     assert pd.api.types.is_numeric_dtype(df["order_value_inr"]), "order_value_inr not numeric"
     print("All assertions passed.")
+
+
+NUM_IMPUTE = ["distance_km", "prep_time_min", "rider_load"]
+
+
+def split_data(df):
+    """80/20 split, stratified on cancelled, seed 42."""
+    train, test = train_test_split(
+        df, test_size=0.2, random_state=42, stratify=df["cancelled"]
+    )
+    return train.copy(), test.copy()
+
+
+def value_fences(train):
+    """IQR fences for order_value_inr, computed on training data only."""
+    q1 = train["order_value_inr"].quantile(0.25)
+    q3 = train["order_value_inr"].quantile(0.75)
+    iqr = q3 - q1
+    return q1 - 1.5 * iqr, q3 + 1.5 * iqr
+
+
+def flag_outliers(train, test):
+    """Add is_value_outlier (1 if outside the training-set fences). Rows are kept."""
+    low, high = value_fences(train)
+    train, test = train.copy(), test.copy()
+    for d in (train, test):
+        d["is_value_outlier"] = (
+            (d["order_value_inr"] < low) | (d["order_value_inr"] > high)
+        ).astype(int)
+    return train, test
+
+
+def impute_train_test(train, test):
+    """Median for numeric columns, mode for weather. Learned on train, applied to both."""
+    medians = train[NUM_IMPUTE].median()
+    weather_mode = train["weather"].mode().iloc[0]
+    out = []
+    for d in (train, test):
+        d = d.copy()
+        d[NUM_IMPUTE] = d[NUM_IMPUTE].fillna(medians)
+        d["weather"] = d["weather"].fillna(weather_mode)
+        out.append(d)
+    return out[0], out[1], medians.to_dict(), weather_mode
+
+
+def merge_reference(train):
+    """Task 5: left-join restaurants, then customers, with separate indicators."""
+    rest = pd.read_csv("data/restaurants.csv")
+    cust = pd.read_csv("data/customers.csv")
+
+    m = train.merge(rest, on="restaurant_id", how="left",
+                    indicator="_merge_restaurant")
+    # orders and customers both have a city column, so rename the duplicate
+    m = m.merge(cust, on="customer_id", how="left",
+                suffixes=("", "_cust"), indicator="_merge_customer")
+
+    assert len(m) == len(train), "merge changed the row count"
+    assert (m["_merge_restaurant"] != "left_only").all(), "orders without a restaurant"
+    assert (m["_merge_customer"] != "left_only").all(), "orders without a customer"
+    return m
+
+def merge_reference(train):
+    """Task 5: left-join restaurants, then customers, with separate indicators."""
+    rest = pd.read_csv("data/restaurants.csv")
+    cust = pd.read_csv("data/customers.csv")
+
+    m = train.merge(rest, on="restaurant_id", how="left",
+                    indicator="_merge_restaurant")
+    # orders and customers both have a city column, so rename the duplicate
+    m = m.merge(cust, on="customer_id", how="left",
+                suffixes=("", "_cust"), indicator="_merge_customer")
+
+    assert len(m) == len(train), "merge changed the row count"
+    assert (m["_merge_restaurant"] != "left_only").all(), "orders without a restaurant"
+    assert (m["_merge_customer"] != "left_only").all(), "orders without a customer"
+    return m

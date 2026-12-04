@@ -1,5 +1,5 @@
 numpy
-pandas
+pandas==3.1.2
 scikit-learn
 imbalanced-learn
 xgboost
@@ -10,4 +10,5 @@ uvicorn
 httpx
 pydantic
 pytest
+scipy==1.18.1
 

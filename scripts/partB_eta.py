@@ -1,16 +1,27 @@
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
-from sklearn.model_selection import GridSearchCV, KFold, cross_val_score, train_test_split
+from sklearn.model_selection import GridSearchCV, KFold, cross_val_score, train_test_split, RandomizedSearchCV
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
 
-from src.experiment_log import file_sha256, log_run
-from src.features import make_steps, NUMERIC, CATEGORICAL
+from src.experiment_log import file_sha256, log_run, LOG_PATH
+from src.features import make_steps, NUMERIC, CATEGORICAL, build_features
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import r2_score
 from xgboost import XGBRegressor
+import json
+from scipy.stats import loguniform, randint, uniform
+import os
+
+import joblib
+
+
+
+
+
+
 
 
 TARGET = "delivery_time_min"
@@ -346,6 +357,286 @@ error when early stopping runs inside cross-validation, where the folds carry no
 The two rankings can disagree because impurity importance is computed on the training data from how much each
 feature reduces split impurity, so it favours continuous features and splits credit among correlated ones,
 while permutation importance measures how much held-out accuracy actually falls when a feature is shuffled.
+""")
+
+# ---------------- Task 6: tuning, experiment log, final model ----------------
+
+
+LINEAR_FAMILY = {"LinearRegression", "KNeighborsRegressor", "Ridge", "Lasso", "ElasticNet"}
+
+
+def clean(v):
+    """numpy numbers to plain Python numbers, so the parameters can be written as JSON."""
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.floating):
+        return float(v)
+    return v
+
+
+def build_estimator(model, params):
+    p = dict(params)
+    if model == "LinearRegression":
+        return LinearRegression(**p)
+    if model == "KNeighborsRegressor":
+        return KNeighborsRegressor(**p)
+    if model == "Ridge":
+        return Ridge(**p)
+    if model == "Lasso":
+        return Lasso(max_iter=20000, **p)
+    if model == "ElasticNet":
+        return ElasticNet(max_iter=20000, **p)
+    if model == "RandomForestRegressor":
+        return RandomForestRegressor(n_jobs=-1, random_state=42, **p)
+    if model == "XGBRegressor":
+        return XGBRegressor(random_state=42, n_jobs=-1, **p)
+    raise ValueError(model)
+
+
+def log_search(prefix, model_name, base_params, search, notes):
+    """Log every candidate of a search: CV mean/std from the search, val RMSE from the 80/20 split."""
+    res = search.cv_results_
+    for i, p in enumerate(res["params"]):
+        params = {**base_params, **{k.replace("model__", ""): clean(v) for k, v in p.items()}}
+        pipe = Pipeline(make_steps(freq_counts, drop_first=False)
+                        + [("model", build_estimator(model_name, params))])
+        pipe.fit(X_tr, y_tr)
+        val = float(np.sqrt(np.mean((y_va - pipe.predict(X_va)) ** 2)))
+        log_run(f"{prefix}_{i + 1:02d}", model_name, DATA_VERSION, params,
+                float(-res["mean_test_score"][i]), float(res["std_test_score"][i]), val, notes)
+
+
+# (a) exhaustive grid search for the random forest: 3 x 4 = 12 configurations
+rf_grid = {"model__max_depth": [8, 12, None], "model__min_samples_leaf": [3, 5, 10, 20]}
+rf_pipe = Pipeline(make_steps(freq_counts, drop_first=False)
+                   + [("model", RandomForestRegressor(n_estimators=200, n_jobs=-1, random_state=42))])
+rf_gs = GridSearchCV(rf_pipe, rf_grid, cv=cv, scoring="neg_root_mean_squared_error", refit=False)
+rf_gs.fit(X_train, y_train)
+log_search("rf_grid", "RandomForestRegressor", {"n_estimators": 200}, rf_gs, "task 6, grid search")
+rf_best = {k.replace("model__", ""): clean(v) for k, v in rf_gs.best_params_.items()}
+print(f"Random forest grid search (12 configs): best {rf_best} | CV RMSE {-rf_gs.best_score_:.4f}")
+
+# (b) randomized search for XGBoost: 25 sampled configurations, fixed tree count (no early stopping)
+xgb_dist = {
+    "model__n_estimators": randint(100, 500),
+    "model__max_depth": randint(2, 7),
+    "model__learning_rate": loguniform(0.02, 0.3),
+    "model__subsample": uniform(0.6, 0.4),
+    "model__colsample_bytree": uniform(0.6, 0.4),
+    "model__min_child_weight": randint(1, 10),
+}
+xgb_pipe = Pipeline(make_steps(freq_counts, drop_first=False)
+                    + [("model", XGBRegressor(random_state=42, n_jobs=-1))])
+xgb_rs = RandomizedSearchCV(xgb_pipe, xgb_dist, n_iter=25, cv=cv,
+                            scoring="neg_root_mean_squared_error", random_state=42, refit=False)
+xgb_rs.fit(X_train, y_train)
+log_search("xgb_rand", "XGBRegressor", {}, xgb_rs, "task 6, randomized search")
+xgb_best = {k.replace("model__", ""): clean(v) for k, v in xgb_rs.best_params_.items()}
+print(f"XGBoost randomized search (25 configs): best {xgb_best} | CV RMSE {-xgb_rs.best_score_:.4f}")
+
+# (c) choose the final configuration: lowest mean CV RMSE among all logged runs (test set not used)
+log_df = pd.read_csv(LOG_PATH)
+cand = log_df[log_df["run_id"] != "FINAL"].sort_values("cv_rmse_mean").reset_index(drop=True)
+best_row = cand.iloc[0]
+best_params = json.loads(best_row["params_json"])
+print("chosen run:", best_row["run_id"], "|", best_row["model"], "|", best_params,
+      "| CV RMSE", round(float(best_row["cv_rmse_mean"]), 4))
+
+# (d) refit on the whole training set, then evaluate on the test set exactly once
+final_pipe = Pipeline(make_steps(freq_counts, drop_first=best_row["model"] in LINEAR_FAMILY)
+                      + [("model", build_estimator(best_row["model"], best_params))])
+final_pipe.fit(X_train, y_train)
+test_pred = final_pipe.predict(X_test)
+test_rmse = float(np.sqrt(np.mean((y_test - test_pred) ** 2)))
+test_mae = float(np.mean(np.abs(y_test - test_pred)))
+test_r2 = float(r2_score(y_test, test_pred))
+log_run("FINAL", best_row["model"], DATA_VERSION, best_params,
+        float(best_row["cv_rmse_mean"]), float(best_row["cv_rmse_std"]), float(best_row["val_rmse"]),
+        f"refit on the whole training set; configuration of run {best_row['run_id']}",
+        test_rmse=test_rmse, test_mae=test_mae, test_r2=test_r2)
+reduction = 100 * (1 - test_rmse / baseline_rmse)
+meets = test_rmse <= target_rmse
+print(f"FINAL test RMSE {test_rmse:.4f} | MAE {test_mae:.4f} | R2 {test_r2:.4f}")
+print(f"baseline RMSE {baseline_rmse:.3f} | reduction {reduction:.1f}% | target (30%) met: {meets}")
+
+# (e) checks on the log
+log_df = pd.read_csv(LOG_PATH)
+assert len(log_df) >= 12, "fewer than 12 runs"
+assert (log_df["run_id"] == "FINAL").sum() == 1, "need exactly one FINAL row"
+assert log_df.loc[log_df["run_id"] != "FINAL", ["test_rmse", "test_mae", "test_r2"]].isna().all().all()
+assert log_df["data_version"].nunique() == 1 and len(log_df["data_version"].iloc[0]) == 64
+print("experiment log:", len(log_df), "runs | data_version", DATA_VERSION[:12] + "...")
+
+top5 = cand.head(5)
+top_md = "| run_id | model | mean CV RMSE | std across folds | validation RMSE |\n|---|---|---|---|---|\n" + "\n".join(
+    f"| {r.run_id} | {r.model} | {r.cv_rmse_mean:.4f} | {r.cv_rmse_std:.4f} | {r.val_rmse:.4f} |"
+    for r in top5.itertuples())
+
+report.append(f"""## Task 6: Validation protocol, tuning and experiment tracking
+
+**Protocol.** The test set is never used to choose anything. Models and settings are compared by 5-fold
+cross-validation on the training set (shuffled, seed 42). One fixed 80/20 validation split of the training set
+(seed 42) gives `val_rmse` for every run: the model is fitted on the other 80 percent, before any refit. The
+chosen configuration is then refitted on the whole training set and evaluated on the test set exactly once.
+That evaluation is the single `FINAL` row of the log.
+
+**Grid search (random forest, 12 configurations):** max_depth in 8, 12, None and min_samples_leaf in 3, 5, 10,
+20, with 200 trees. Best: {rf_best}, mean CV RMSE {-rf_gs.best_score_:.4f}.
+
+**Randomized search (XGBoost, 25 sampled configurations):** n_estimators 100 to 500, max_depth 2 to 6,
+learning_rate 0.02 to 0.3 (log scale), subsample and colsample_bytree 0.6 to 1.0, min_child_weight 1 to 9.
+Best: {xgb_best}, mean CV RMSE {-xgb_rs.best_score_:.4f}. The cross-validated runs use a fixed number of
+trees; early stopping is used only for the single validation-split fit of task 5.
+
+**Experiment log:** `experiments/experiment_log.csv` has {len(log_df)} runs with the columns run_id, model,
+data_version, params_json, cv_rmse_mean, cv_rmse_std, val_rmse, test_rmse, test_mae, test_r2 and notes.
+`data_version` is the SHA-256 hash of `data/train.csv` (the same 64 characters in every row). The test columns
+are empty in every run except `FINAL`.
+
+**Five best runs by mean CV RMSE**
+
+{top_md}
+
+**Selection rule and choice.** The final model is the run with the lowest mean cross-validated RMSE:
+`{best_row['run_id']}` ({best_row['model']}, parameters {best_params}).
+
+**Final test result (single evaluation, `FINAL` row):** RMSE {test_rmse:.4f} min, MAE {test_mae:.4f} min,
+R-squared {test_r2:.4f}. The baseline RMSE is {baseline_rmse:.3f} min and the target is {target_rmse:.3f} min.
+The final model reduces the baseline RMSE by {reduction:.1f} percent, so the 30 percent success criterion is
+{"met" if meets else "not met"}.
+""")
+
+# ---------------- Task 7: residual and segment analysis (test set) ----------------
+resid = y_test.to_numpy(dtype=float) - np.asarray(test_pred, dtype=float)   # actual minus predicted
+resid_mean = float(resid.mean())
+resid_std = float(resid.std(ddof=1))
+rmse_all = float(np.sqrt(np.mean(resid ** 2)))
+mae_all = float(np.mean(np.abs(resid)))
+p90_all = float(np.quantile(np.abs(resid), 0.90))
+print(f"residuals (actual - predicted): mean {resid_mean:.3f} | std {resid_std:.3f} | RMSE {rmse_all:.3f}")
+
+seg = test[["city", "distance_km"]].copy()
+seg["resid"] = resid
+seg["band"] = pd.cut(seg["distance_km"], bins=[0, 2, 5, np.inf], right=False,
+                     labels=["short (under 2 km)", "medium (2 to under 5 km)",
+                             "long (5 km or more)"]).astype(object)
+seg["band"] = seg["band"].fillna("distance missing")
+
+
+def seg_table(col, order=None):
+    g = seg.groupby(col)["resid"]
+    out = pd.DataFrame({
+        "orders": g.size(),
+        "rmse": g.apply(lambda r: float(np.sqrt(np.mean(r ** 2)))),
+        "resid_std": g.std(ddof=1),
+        "p90_abs_error": g.apply(lambda r: float(np.quantile(np.abs(r), 0.90))),
+    })
+    if order is not None:
+        out = out.loc[[o for o in order if o in out.index]]
+    return out
+
+
+BANDS = ["short (under 2 km)", "medium (2 to under 5 km)", "long (5 km or more)"]
+city_tab = seg_table("city")
+band_tab = seg_table("band", BANDS + ["distance missing"])
+print(city_tab.round(3))
+print(band_tab.round(3))
+
+
+def df_md(df, label):
+    lines = [f"| {label} | orders | RMSE | residual std | 90th percentile of absolute error |",
+             "|---|---|---|---|---|"]
+    for name, r in df.iterrows():
+        lines.append(f"| {name} | {int(r.orders)} | {r.rmse:.3f} | {r.resid_std:.3f} | {r.p90_abs_error:.3f} |")
+    return "\n".join(lines)
+
+
+three = band_tab.loc[BANDS, "resid_std"]
+if three.is_monotonic_increasing:
+    pattern = (f"The spread of the residuals widens with distance: its standard deviation is "
+               f"{three.iloc[0]:.2f} min for short, {three.iloc[1]:.2f} for medium and {three.iloc[2]:.2f} for long orders.")
+elif three.is_monotonic_decreasing:
+    pattern = (f"The spread of the residuals narrows with distance: its standard deviation is "
+               f"{three.iloc[0]:.2f} min for short, {three.iloc[1]:.2f} for medium and {three.iloc[2]:.2f} for long orders.")
+else:
+    pattern = (f"The spread of the residuals does not move in one direction with distance (standard deviation "
+               f"{three.iloc[0]:.2f}, {three.iloc[1]:.2f} and {three.iloc[2]:.2f} min for short, medium and long orders).")
+print(pattern)
+
+all_rmse = pd.concat([city_tab["rmse"], band_tab["rmse"]])
+worst_name, worst_val = all_rmse.idxmax(), float(all_rmse.max())
+long_p90 = float(band_tab.loc["long (5 km or more)", "p90_abs_error"])
+short_p90 = float(band_tab.loc["short (under 2 km)", "p90_abs_error"])
+miss = band_tab.loc["distance missing"] if "distance missing" in band_tab.index else None
+miss_text = (f"{int(miss.orders)} test orders have no distance and fall in no band; their RMSE is {miss.rmse:.3f} min "
+             f"and their residual standard deviation is {miss.resid_std:.3f} min." if miss is not None
+             else "No test order has a missing distance.")
+
+report.append(f"""## Task 7: Residual and segment analysis (test set, final model)
+
+Residual = actual minus predicted delivery time. Over all {len(resid)} test orders the mean residual is
+{resid_mean:.3f} min and the standard deviation is {resid_std:.3f} min (RMSE {rmse_all:.3f} min, MAE {mae_all:.3f} min).
+
+**By city**
+
+{df_md(city_tab, "City")}
+
+**By distance band** (cut points: short under 2 km, medium 2 to under 5 km, long 5 km or more)
+
+{df_md(band_tab, "Distance band")}
+
+{miss_text} They are excluded from the three bands and reported as the separate "distance missing" row.
+
+**Does the spread grow with distance?** {pattern} For the customer, this means the estimate should be shown as a
+range rather than one number, and the range should be wider for long distances: about 9 in 10 deliveries land
+within {short_p90:.1f} minutes of the estimate for short orders and within {long_p90:.1f} minutes for long orders.
+
+**In business language.** A typical estimate is off by about {mae_all:.1f} minutes, and 9 in 10 estimates are
+within {p90_all:.1f} minutes of the real delivery time. Always guessing the average would be off by
+{baseline_rmse:.1f} minutes (RMSE), so the model removes most of the uncertainty.
+
+**Limitations.** The model is least reliable for {worst_name} (RMSE {worst_val:.2f} min), and it cannot see
+real-world events such as traffic jams, rider no-shows or road closures, so unusual delays are underestimated.
+It was trained on synthetic orders from January to April 2026 only, so it must be re-checked on live data and
+retrained when weather, rider supply or the restaurant mix changes.
+""")
+
+# ---------------- Task 8: save the artefact ----------------
+
+os.makedirs("models", exist_ok=True)
+MODEL_PATH = "models/eta_pipeline.joblib"
+assert final_pipe.steps[0][1].func is build_features, "build_features must be the first step"
+joblib.dump(final_pipe, MODEL_PATH, compress=3)
+size_mb = os.path.getsize(MODEL_PATH) / (1024 * 1024)
+model_hash = file_sha256(MODEL_PATH)
+print(f"saved {MODEL_PATH} | size {size_mb:.3f} MB | SHA-256 {model_hash}")
+assert size_mb < 25, "model file is 25 MB or larger: restrict the model or compress"
+
+# reload check on five test rows that have no missing value in any column
+loaded = joblib.load(MODEL_PATH)
+five = test.dropna().head(5)
+p_loaded = loaded.predict(five.drop(columns=[TARGET]))
+p_orig = final_pipe.predict(five.drop(columns=[TARGET]))
+assert np.allclose(p_loaded, p_orig, atol=1e-9)
+print("reloaded model, five test rows | predicted:", np.round(p_loaded, 1).tolist(),
+      "| actual:", five[TARGET].tolist())
+
+report.append(f"""## Task 8: Saved artefact
+
+The final pipeline (feature builder, imputation, scaling and encoding, and the model `{best_row['model']}`)
+is saved with `joblib.dump(final_pipe, "models/eta_pipeline.joblib", compress=3)`.
+
+- **File size:** {size_mb:.3f} MB (limit 25 MB).
+- **SHA-256:** `{model_hash}`
+- **First step:** `build_features`, wrapped in `FunctionTransformer(build_features, kw_args={{"freq_counts": ...}})`.
+- **Reload check:** the saved file was loaded again and predicted five test rows with no missing value; the
+  predictions equal those of the in-memory pipeline to within 1e-9.
+
+To load it, run from the repository root so that `src` can be imported:
+`joblib.load("models/eta_pipeline.joblib")`.
+
+**Security note:** a model file is a pickle and can run arbitrary code when loaded. Never load a model file
+from an untrusted source.
 """)
 # --- write report (keep this block at the bottom) ---
 with open("reports/partB_eta_model.md", "w", encoding="utf-8") as f:

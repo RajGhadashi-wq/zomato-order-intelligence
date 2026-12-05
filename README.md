@@ -198,3 +198,263 @@ python scripts/partA_numpy_exercise.py
 python scripts/partA_eda.py
 python scripts/partA_hypothesis_tests.py
 ```
+
+## Part B: Predictive modelling
+
+**Goal.** Build the platform's predictive models on the Part A split (`data/train.csv`, 9,568 rows, and
+`data/test.csv`, 2,392 rows): a delivery-time (ETA) regression model (Stage 1, tasks 1 to 8), a
+cancellation-risk classifier for a rare event (Stage 2, tasks 9 to 16) and a neural-network challenger
+(Stage 3, tasks 17 to 21). Stage 1 is complete and Stage 2 is in progress (tasks 9 to 11 done). The ETA
+code is in `src/features.py`, `src/experiment_log.py` and `scripts/partB_eta.py`; the cancellation code is in
+`scripts/partB_cancel.py`. The reports are `reports/partB_eta_model.md` and `reports/partB_cancel_risk.md`.
+
+### Task 1 (Stage 1): Problem framing and baseline
+
+The target is `delivery_time_min` (minutes from order to delivery), the problem is supervised regression, and
+the metric is RMSE in minutes. The baseline predicts the training-set mean for every order:
+
+| Item | Value |
+|---|---|
+| Baseline prediction (training mean) | 53.917 min |
+| Baseline test RMSE (reporting figure only) | 14.750 min |
+| Success criterion (RMSE at least 30 percent lower) | 10.325 min or lower |
+
+Missing values are imputed inside the pipelines, so imputation is learned on training data only.
+
+### Task 2 (Stage 1): Features, pipeline and leakage register
+
+`build_features(df, freq_counts)` in `src/features.py` is the first step of the saved pipeline. It joins
+`restaurants.csv` on `restaurant_id`, extracts the hour from `order_ts` with a peak-hour flag (19 to 21
+inclusive), encodes the hour cyclically with sine and cosine, frequency-encodes `restaurant_id` and adds one
+interaction feature (`dist_x_rain`, distance times a rain indicator) and one binned feature (`dist_bin`).
+`freq_counts` is a dictionary of training-set order counts per restaurant, computed once; a restaurant not
+seen in training gets 0, so training and serving use the same numbers.
+
+A column transformer follows this step inside one scikit-learn pipeline: median imputation and scaling for the
+numeric features, most-frequent imputation and one-hot encoding for the categorical features (unknown
+categories ignored), all fitted on training data only. The linear-family models use
+`OneHotEncoder(drop="first")`; tree models keep the full one-hot encoding.
+
+- **Design matrix check:** the linear matrix has 31 columns, and the rank of the matrix with an intercept
+  column is 32, so it has full column rank (asserted in code). The tree matrix has 36 columns.
+
+| Decision | Columns |
+|---|---|
+| Excluded | `order_id`, `customer_id` (identifiers), `cancelled`, `refund_issued` (outcomes known only after the order), `is_value_outlier` (analysis flag from Part A) |
+| Replaced | `restaurant_id` by a frequency count and the restaurant attributes; `order_ts` by hour features |
+| Kept | order-time inputs: `city`, `items`, `order_value_inr`, `distance_km`, `weather`, `payment_mode`, `promo_used`, and also `prep_time_min` and `rider_load` |
+| Target | `delivery_time_min` |
+
+`prep_time_min` and `rider_load` are kept because the ETA is shown after the restaurant accepts the order and
+a rider is assigned, so both values exist at that moment. The serving feature list in Part E follows this
+register.
+
+### Task 3 (Stage 1): Linear regression and k-nearest neighbours
+
+Both models are the full task 2 pipeline plus the regressor, scored by 5-fold cross-validation on the training
+set (shuffled, seed 42). The test set is not used.
+
+| Model | Setting | Mean CV RMSE (min) | Std across folds |
+|---|---|---|---|
+| Linear regression | none | 4.7929 | 0.1463 |
+| k-nearest neighbours | k = 15 (best odd k from 3 to 31) | 7.0514 | 0.1970 |
+
+For k-NN the error falls from 7.7940 at k = 3 to 7.0514 at k = 15 and then rises again to 7.1860 at k = 31.
+The three largest linear coefficients (numeric features are standardised, dummies are differences from the
+baseline category: weather clear, payment card, city Bengaluru, cuisine Biryani, distance bin 0-2):
+
+| Feature | Coefficient | Meaning |
+|---|---|---|
+| `weather` = heavy_rain | +14.08 | heavy-rain orders take about 14 minutes longer than clear-weather orders, other features fixed |
+| `distance_km` | +11.47 | one standard deviation more distance adds about 11.5 minutes, other features fixed |
+| `weather` = rain | +6.01 | rain orders take about 6 minutes longer than clear-weather orders, other features fixed |
+
+### Task 4 (Stage 1): Regularisation
+
+Penalty strengths were chosen by 5-fold cross-validation on the training set from logarithmic grids (Ridge
+alpha 1e-3 to 1e3, Lasso and ElasticNet alpha 1e-4 to 1e1, ElasticNet l1_ratio 0.2, 0.5 and 0.8). No chosen
+value sits at the edge of its grid.
+
+| Model | Chosen setting | Mean CV RMSE (min) | Std across folds |
+|---|---|---|---|
+| Ridge | alpha = 1.0 | 4.7929 | 0.1465 |
+| Lasso | alpha = 0.01 | 4.7917 | 0.1476 |
+| ElasticNet | alpha = 0.001, l1_ratio = 0.8 | 4.7925 | 0.1467 |
+
+Lasso sets 7 of the 31 coefficients exactly to zero: `items`, `price_tier`, `hour_sin`, the `cod` and `wallet`
+payment dummies, the Mumbai dummy and the Pizza dummy. A zeroed dummy means that category is no different from
+its baseline category. Ridge sets none. Lasso adds the sum of absolute coefficients to the loss, a penalty with
+a sharp corner at zero, so a feature that adds little can land exactly on zero; Ridge adds the sum of squares,
+whose pull weakens as a coefficient shrinks, so coefficients approach zero without reaching it. The data is
+built from an almost linear formula plus noise, so regularisation changes the error very little.
+
+### Task 5 (Stage 1): Tree ensembles
+
+Both tree models use the full one-hot encoding and the fixed 80/20 validation split of the training set
+(seed 42), which every run in this stage reuses.
+
+| Model | Setting | Result |
+|---|---|---|
+| Random forest | 200 trees, min_samples_leaf 5, out-of-bag scoring | OOB R-squared 0.8678; validation R-squared 0.8647; validation RMSE 5.2631; CV RMSE 5.2996 (std 0.1381) |
+| XGBoost | learning rate 0.05, depth 4, early stopping (patience 30) on the validation split | best iteration 232; validation R-squared 0.8823; validation RMSE 4.9083; CV RMSE 4.9283 (std 0.1487) |
+
+Early stopping is used only for the single validation-split fit. The cross-validated XGBoost uses a fixed 233
+trees (best iteration plus one), because XGBoost raises an error when early stopping runs inside
+cross-validation, where the folds carry no validation set.
+
+| Rank | Impurity importance (forest) | Share | Permutation importance (validation split) | Value |
+|---|---|---|---|---|
+| 1 | `distance_km` | 0.6571 | `distance_km` | 1.0359 |
+| 2 | `prep_time_min` | 0.1493 | `prep_time_min` | 0.2261 |
+| 3 | `dist_x_rain` | 0.0586 | `dist_x_rain` | 0.0915 |
+| 4 | `rider_load` | 0.0271 | `rider_load` | 0.0410 |
+| 5 | `is_peak` | 0.0228 | `is_peak` | 0.0399 |
+
+Here both methods agree on the top five. In general they can differ, because impurity importance is computed on
+training data and favours continuous features and splits credit among correlated ones, while permutation
+importance measures how much held-out accuracy falls when a feature is shuffled.
+
+### Task 6 (Stage 1): Validation protocol, tuning and experiment tracking
+
+The test set is never used to choose anything. Models and settings are compared by 5-fold cross-validation on
+the training set (shuffled, seed 42), and `val_rmse` comes from the fixed 80/20 validation split. The chosen
+configuration is refitted on the whole training set and evaluated on the test set once; that evaluation is the
+single `FINAL` row of the log.
+
+- **Grid search (random forest, 12 settings):** max_depth in 8, 12, None and min_samples_leaf in 3, 5, 10, 20.
+  Best: max_depth 12, min_samples_leaf 3, CV RMSE 5.2894.
+- **Randomized search (XGBoost, 25 sampled settings, fixed tree count):** best CV RMSE 4.9126 with
+  n_estimators 417, max_depth 4, learning_rate 0.0312, subsample 0.689, colsample_bytree 0.722 and
+  min_child_weight 9.
+- **Experiment log:** `experiments/experiment_log.csv` has 59 runs with the columns run_id, model,
+  data_version, params_json, cv_rmse_mean, cv_rmse_std, val_rmse, test_rmse, test_mae, test_r2 and notes.
+  `data_version` is the SHA-256 hash of `data/train.csv` (the same 64 characters in every row). The test
+  columns are empty in every row except `FINAL` (checked by assertions).
+- **Selection rule:** the lowest mean cross-validated RMSE, which chose Lasso with alpha 0.01 (CV RMSE
+  4.7917). The best linear runs differ by about 0.001, far less than the fold-to-fold spread of about 0.15,
+  so they are practically tied; the rule was fixed before looking at the test set and picked Lasso.
+
+| Final model | Test RMSE | Test MAE | Test R-squared | Reduction against baseline |
+|---|---|---|---|---|
+| Lasso, alpha 0.01 | 4.9148 min | 3.5276 min | 0.8890 | 66.7 percent (target of 30 percent met) |
+
+### Task 7 (Stage 1): Residual and segment analysis (test set)
+
+Residual means actual minus predicted. Over all 2,392 test orders the mean residual is -0.044 min and the
+standard deviation is 4.916 min, so the model is not biased.
+
+| Segment | Orders | RMSE (min) | Residual std | 90th percentile of absolute error |
+|---|---|---|---|---|
+| Bengaluru | 518 | 4.612 | 4.616 | 6.970 |
+| Delhi | 450 | 4.740 | 4.744 | 6.388 |
+| Hyderabad | 426 | 4.925 | 4.931 | 7.012 |
+| Mumbai | 525 | 4.811 | 4.815 | 7.680 |
+| Pune | 473 | 5.473 | 5.466 | 7.584 |
+| Short distance (under 2 km) | 535 | 3.520 | 3.521 | 5.682 |
+| Medium distance (2 to under 5 km) | 1,076 | 3.939 | 3.939 | 6.535 |
+| Long distance (5 km or more) | 690 | 4.984 | 4.988 | 7.953 |
+| Distance missing | 91 | 13.795 | 13.838 | 16.579 |
+
+The spread of the residuals widens with distance (standard deviation 3.52, 3.94 and 4.99 min), so the ETA
+should be shown as a range that is wider for long distances. In business terms, a typical estimate is off by
+about 3.5 minutes and 9 in 10 estimates are within about 7 minutes of the real delivery time.
+
+**Limitations.** The 91 test orders without a distance have an RMSE of 13.795 min, almost as large as the
+baseline's, because the model fills the gap with the training median and distance is its strongest feature.
+The Part E API should therefore require `distance_km`. The model also cannot see real-world events such as
+traffic or rider no-shows, and it was trained on synthetic data from January to April 2026 only.
+
+### Task 8 (Stage 1): Saved artefact
+
+The final pipeline (feature builder, imputation, scaling, encoding and the Lasso model) is saved with
+`joblib.dump(final_pipe, "models/eta_pipeline.joblib", compress=3)`.
+
+| Item | Value |
+|---|---|
+| File | `models/eta_pipeline.joblib` |
+| Size | 0.003 MB (limit 25 MB) |
+| SHA-256 | `0be21e7e8628d62e3380add90bc013f10affb790712de2bcc0c65bfa13accd14` |
+| First step | `build_features` |
+
+The file was loaded again and predicted five test rows with no missing value; the predictions equal those of
+the in-memory pipeline. A model file is a pickle and can run arbitrary code when loaded, so a model file from an
+untrusted source must never be loaded.
+
+### Task 9 (Stage 2): Cancellation framing and imbalance diagnostics
+
+The event is that an order is cancelled before delivery, so the positive class is `cancelled` = 1. Predicting it
+at order time lets operations confirm shaky orders proactively.
+
+| Item | Training set | Test set |
+|---|---|---|
+| Orders | 9,568 | 2,392 |
+| Cancelled | 626 (0.0654) | 157 (0.0656) |
+| Accuracy of a "never cancelled" dummy | not used | 0.9344 |
+| Precision-recall AUC of a no-skill classifier | not used | 0.0656 (the positive rate) |
+
+Accuracy is a poor headline metric here, because a model that never flags anything already scores 93.4
+percent while catching no cancellation. ROC-AUC also flatters a rare class, because the huge number of true
+negatives keeps the false positive rate low even when many flags are wrong. The precision-recall AUC measures
+how well the rare positives are found and how clean the flags are, so it is the preferred headline metric.
+
+### Task 10 (Stage 2): Leakage audit with evidence
+
+| Model | ROC-AUC |
+|---|---|
+| Logistic regression with `refund_issued` and `delivery_time_min` added (test set) | 0.9978 |
+| Same model without those two columns (5-fold CV on the training set, std 0.0238) | 0.7789 |
+
+`refund_issued` is recorded after the outcome, because every cancelled order gets a refund, so it nearly spells
+out the label. `delivery_time_min` exists only after delivery, and a cancelled order is never delivered, so it
+also reveals the label. Neither value exists at order time, so the very high AUC is an illusion that would vanish
+in production. Both columns are excluded, and the leakage register of the cancellation model is in
+`reports/partB_cancel_risk.md`. It keeps the same order-time features as Stage 1.
+
+### Task 11 (Stage 2): Logistic regression
+
+The model is the Stage 1 preprocessing pipeline followed by `LogisticRegression` (only `max_iter` is raised to
+2000 so the solver converges). The figures below are reporting figures on the test set at the 0.5 threshold;
+nothing is chosen from them.
+
+| Model | TN | FP | FN | TP | Precision | Recall | F1 | Orders flagged |
+|---|---|---|---|---|---|---|---|---|
+| Default | 2227 | 8 | 143 | 14 | 0.6364 | 0.0892 | 0.1564 | 22 |
+| Class-weighted (`class_weight="balanced"`) | 1652 | 583 | 40 | 117 | 0.1671 | 0.7452 | 0.2730 | 700 |
+
+Precision, recall and F1 were also computed by hand from the confusion-matrix cells and asserted to equal the
+library values to within 1e-12. The default model rarely crosses 0.5 for a rare event, so it misses 143 of the
+157 cancellations. Class weights make a missed cancellation cost more during training, which lifts recall to
+0.7452 at the price of 583 false alarms, and the weighted probabilities are no longer calibrated estimates of
+the true cancellation rate.
+
+The model outputs a probability, and the class is only that probability cut at 0.5. The five test orders with
+the highest default probability:
+
+| order_id | Actual | Default probability | Default class | Weighted probability | Weighted class |
+|---|---|---|---|---|---|
+| 108498 | 1 | 0.8403 | 1 | 0.9888 | 1 |
+| 108013 | 1 | 0.8218 | 1 | 0.9867 | 1 |
+| 106784 | 1 | 0.7573 | 1 | 0.9775 | 1 |
+| 107570 | 1 | 0.7221 | 1 | 0.9787 | 1 |
+| 101676 | 0 | 0.6928 | 1 | 0.9764 | 1 |
+
+Four of these five orders were really cancelled; order 101676 is a false alarm. Most real cancellations never
+reach a probability of 0.5 under the default model, which is why its recall is only 0.0892.
+
+### Part B outputs so far
+
+`reports/partB_eta_model.md`, `reports/partB_cancel_risk.md`, `experiments/experiment_log.csv`,
+`models/eta_pipeline.joblib`.
+
+### Part B reproduction commands
+
+Run from the repository root with `PYTHONPATH=.` set (PowerShell: `$env:PYTHONPATH="."`), after the Part A
+commands. Each script rebuilds its report and takes several minutes because of cross-validation and tuning:
+
+```bash
+python scripts/partB_eta.py
+python scripts/partB_cancel.py
+```
+
+**Still to do in Part B:** Stage 2 tasks 12 to 16 (resampling inside cross-validation, trees and pruning, a
+cost-based threshold, SHAP, the saved cancellation pipeline) and Stage 3 (the PyTorch challenger).

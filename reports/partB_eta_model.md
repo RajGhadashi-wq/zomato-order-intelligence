@@ -167,3 +167,98 @@ error when early stopping runs inside cross-validation, where the folds carry no
 The two rankings can disagree because impurity importance is computed on the training data from how much each
 feature reduces split impurity, so it favours continuous features and splits credit among correlated ones,
 while permutation importance measures how much held-out accuracy actually falls when a feature is shuffled.
+
+## Task 6: Validation protocol, tuning and experiment tracking
+
+**Protocol.** The test set is never used to choose anything. Models and settings are compared by 5-fold
+cross-validation on the training set (shuffled, seed 42). One fixed 80/20 validation split of the training set
+(seed 42) gives `val_rmse` for every run: the model is fitted on the other 80 percent, before any refit. The
+chosen configuration is then refitted on the whole training set and evaluated on the test set exactly once.
+That evaluation is the single `FINAL` row of the log.
+
+**Grid search (random forest, 12 configurations):** max_depth in 8, 12, None and min_samples_leaf in 3, 5, 10,
+20, with 200 trees. Best: {'max_depth': 12, 'min_samples_leaf': 3}, mean CV RMSE 5.2894.
+
+**Randomized search (XGBoost, 25 sampled configurations):** n_estimators 100 to 500, max_depth 2 to 6,
+learning_rate 0.02 to 0.3 (log scale), subsample and colsample_bytree 0.6 to 1.0, min_child_weight 1 to 9.
+Best: {'colsample_bytree': 0.7219125032632117, 'learning_rate': 0.03123779031047013, 'max_depth': 4, 'min_child_weight': 9, 'n_estimators': 417, 'subsample': 0.6888431241882921}, mean CV RMSE 4.9126. The cross-validated runs use a fixed number of
+trees; early stopping is used only for the single validation-split fit of task 5.
+
+**Experiment log:** `experiments/experiment_log.csv` has 59 runs with the columns run_id, model,
+data_version, params_json, cv_rmse_mean, cv_rmse_std, val_rmse, test_rmse, test_mae, test_r2 and notes.
+`data_version` is the SHA-256 hash of `data/train.csv` (the same 64 characters in every row). The test columns
+are empty in every run except `FINAL`.
+
+**Five best runs by mean CV RMSE**
+
+| run_id | model | mean CV RMSE | std across folds | validation RMSE |
+|---|---|---|---|---|
+| lasso | Lasso | 4.7917 | 0.1476 | 4.7767 |
+| elasticnet | ElasticNet | 4.7925 | 0.1467 | 4.7793 |
+| ridge | Ridge | 4.7929 | 0.1465 | 4.7804 |
+| linear | LinearRegression | 4.7929 | 0.1463 | 4.7810 |
+| xgb_rand_25 | XGBRegressor | 4.9126 | 0.1516 | 4.8990 |
+
+**Selection rule and choice.** The final model is the run with the lowest mean cross-validated RMSE:
+`lasso` (Lasso, parameters {'alpha': 0.01}).
+
+**Final test result (single evaluation, `FINAL` row):** RMSE 4.9148 min, MAE 3.5276 min,
+R-squared 0.8890. The baseline RMSE is 14.750 min and the target is 10.325 min.
+The final model reduces the baseline RMSE by 66.7 percent, so the 30 percent success criterion is
+met.
+
+## Task 7: Residual and segment analysis (test set, final model)
+
+Residual = actual minus predicted delivery time. Over all 2392 test orders the mean residual is
+-0.044 min and the standard deviation is 4.916 min (RMSE 4.915 min, MAE 3.528 min).
+
+**By city**
+
+| City | orders | RMSE | residual std | 90th percentile of absolute error |
+|---|---|---|---|---|
+| Bengaluru | 518 | 4.612 | 4.616 | 6.970 |
+| Delhi | 450 | 4.740 | 4.744 | 6.388 |
+| Hyderabad | 426 | 4.925 | 4.931 | 7.012 |
+| Mumbai | 525 | 4.811 | 4.815 | 7.680 |
+| Pune | 473 | 5.473 | 5.466 | 7.584 |
+
+**By distance band** (cut points: short under 2 km, medium 2 to under 5 km, long 5 km or more)
+
+| Distance band | orders | RMSE | residual std | 90th percentile of absolute error |
+|---|---|---|---|---|
+| short (under 2 km) | 535 | 3.520 | 3.521 | 5.682 |
+| medium (2 to under 5 km) | 1076 | 3.939 | 3.939 | 6.535 |
+| long (5 km or more) | 690 | 4.984 | 4.988 | 7.953 |
+| distance missing | 91 | 13.795 | 13.838 | 16.579 |
+
+91 test orders have no distance and fall in no band; their RMSE is 13.795 min and their residual standard deviation is 13.838 min. They are excluded from the three bands and reported as the separate "distance missing" row.
+
+**Does the spread grow with distance?** The spread of the residuals widens with distance: its standard deviation is 3.52 min for short, 3.94 for medium and 4.99 for long orders. For the customer, this means the estimate should be shown as a
+range rather than one number, and the range should be wider for long distances: about 9 in 10 deliveries land
+within 5.7 minutes of the estimate for short orders and within 8.0 minutes for long orders.
+
+**In business language.** A typical estimate is off by about 3.5 minutes, and 9 in 10 estimates are
+within 7.2 minutes of the real delivery time. Always guessing the average would be off by
+14.7 minutes (RMSE), so the model removes most of the uncertainty.
+
+**Limitations.** The model is least reliable for distance missing (RMSE 13.80 min), and it cannot see
+real-world events such as traffic jams, rider no-shows or road closures, so unusual delays are underestimated.
+It was trained on synthetic orders from January to April 2026 only, so it must be re-checked on live data and
+retrained when weather, rider supply or the restaurant mix changes.
+
+## Task 8: Saved artefact
+
+The final pipeline (feature builder, imputation, scaling and encoding, and the model `Lasso`)
+is saved with `joblib.dump(final_pipe, "models/eta_pipeline.joblib", compress=3)`.
+
+- **File size:** 0.003 MB (limit 25 MB).
+- **SHA-256:** `0be21e7e8628d62e3380add90bc013f10affb790712de2bcc0c65bfa13accd14`
+- **First step:** `build_features`, wrapped in `FunctionTransformer(build_features, kw_args={"freq_counts": ...})`.
+- **Reload check:** the saved file was loaded again and predicted five test rows with no missing value; the
+  predictions equal those of the in-memory pipeline to within 1e-9.
+
+To load it, run from the repository root so that `src` can be imported:
+`joblib.load("models/eta_pipeline.joblib")`.
+
+**Security note:** a model file is a pickle and can run arbitrary code when loaded. Never load a model file
+from an untrusted source.

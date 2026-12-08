@@ -458,3 +458,194 @@ python scripts/partB_cancel.py
 
 **Still to do in Part B:** Stage 2 tasks 12 to 16 (resampling inside cross-validation, trees and pruning, a
 cost-based threshold, SHAP, the saved cancellation pipeline) and Stage 3 (the PyTorch challenger).
+
+### Task 12 (Stage 2): Resampling inside the validation loop
+
+Five approaches were compared with stratified 5-fold cross-validation on the training set (`shuffle=True`,
+`random_state=42`, the same folds for every approach). The test set is not used. The metrics are means over the
+five validation folds, at the default 0.5 threshold for precision, recall and F1.
+
+| Approach | Precision | Recall | F1 | PR-AUC | PR-AUC std across folds | ROC-AUC |
+|---|---|---|---|---|---|---|
+| (a) Logistic regression, default | 0.5200 | 0.0559 | 0.1004 | 0.2597 | 0.0348 | 0.7789 |
+| (b) Logistic regression, class weights | 0.1523 | 0.6806 | 0.2488 | 0.2512 | 0.0320 | 0.7767 |
+| (c) Logistic regression + SMOTE | 0.1512 | 0.6822 | 0.2474 | 0.2493 | 0.0307 | 0.7740 |
+| (d) Random forest, class weights | 0.2468 | 0.4027 | 0.3055 | 0.2464 | 0.0282 | 0.7683 |
+| (e) XGBoost, scale_pos_weight | 0.1744 | 0.6023 | 0.2704 | 0.2564 | 0.0298 | 0.7718 |
+
+- Approach (b) uses `class_weight="balanced"`. Approach (d) is a random forest with 200 trees and
+  `min_samples_leaf` 5. Approach (e) is XGBoost with 300 trees, depth 3, learning rate 0.05 and
+  `scale_pos_weight` set to the negative-to-positive ratio of the training labels (14.284). The forest and XGBoost
+  settings are fixed and not tuned.
+- **Oversampling runs only on training folds.** scikit-learn's own `Pipeline` rejects a sampler step, so approach
+  (c) uses `imblearn.pipeline.Pipeline` with the steps `build_features`, `prep`, `smote` and `model`. The sampler
+  acts only while fitting, so the validation fold and the test set are never oversampled. In fold 1 the training
+  part has `{0: 7153, 1: 501}` cases before SMOTE and `{0: 7153, 1: 7153}` after it, while the validation part keeps
+  its original `{0: 1789, 1: 125}`.
+- SMOTE interpolates between neighbours, so on one-hot columns it creates fractional dummy values; this is accepted
+  here because the brief names SMOTE.
+
+**Choice.** The best approach by mean cross-validated precision-recall AUC is **(a) logistic regression with default
+settings** (0.2597, std 0.0348). The runner-up is (e) XGBoost (0.2564). The gap is 0.0032, far smaller than one fold
+standard deviation (0.0348), so this is a near-tie: all five PR-AUC values lie within 0.013 of each other, and the
+ranking could change with a different split. The best approach is still chosen by the stated criterion.
+
+Precision and recall at 0.5 differ a lot between the approaches (recall 0.056 for (a) against about 0.68 for (b) and
+(c)), but the PR-AUC is almost the same, because class weights and SMOTE mostly shift the predicted probabilities,
+that is the operating point, and change the ranking of the orders very little. The operating point is set properly
+by the cost-based threshold of task 14. The no-skill PR-AUC is the positive rate, 0.0654.
+
+### Task 13 (Stage 2): Decision tree and pruning
+
+Both trees use the Gini criterion, the full one-hot encoding and the same preprocessing pipeline as the other
+models. The PR-AUC values on the test set are reporting figures only; the pruning settings were chosen by 5-fold
+cross-validation on the training set (the same folds as task 12), never on the test set.
+
+| Tree | Settings | Depth | Leaves | PR-AUC train | PR-AUC test | Train-test gap |
+|---|---|---|---|---|---|---|
+| Fully grown | no depth limit | 22 | 744 | 1.0000 | 0.0820 | 0.9180 |
+| Pruned | max_depth 4, min_samples_leaf 50 | 4 | 14 | 0.2033 | 0.2071 | -0.0038 |
+
+The fully grown tree memorises the training orders (a train PR-AUC of 1.0000) and barely beats the no-skill value on
+new orders (0.0820 against 0.0656). The pruned tree was chosen from a grid of max_depth 2, 3, 4 and min_samples_leaf
+20, 50, 100, 200 and reached a mean cross-validated PR-AUC of 0.1771. Pruning shrank the train-test gap from 0.9180
+to -0.0038; the slightly negative value means the test figure is a little higher than the train figure, which is
+within noise.
+
+**Root node Gini impurity, by hand.** With a cancellation proportion of about 0.0654 in the training set, the
+impurity is 1 - ((1 - p)^2 + p^2) = 0.122292. The library reports the same 0.122292, and the script asserts that
+the two agree to within 1e-9.
+
+**Rules of the pruned tree.** The numeric features are standardised, so thresholds are in standard deviations from
+the training mean. The first split is on `distance_km` (at 1.52), followed by splits on payment by cash on
+delivery, `order_value_inr` and `rider_load`, with `hour_cos` appearing in one branch; these are the same drivers
+that the other models find. Every leaf predicts class 0 (not cancelled), because even the riskiest leaf has more
+non-cancelled than cancelled orders. The tree is still useful as a ranking, since leaves with a higher share of
+cancelled orders get a higher predicted probability, which is why its PR-AUC (0.2071) is far above 0.0656 even
+though its predicted classes at 0.5 are all 0. The full printed rules are in `reports/partB_cancel_risk.md`.
+
+### Task 14 (Stage 2): Threshold chosen by business cost
+
+A cancellation that is not flagged (false negative) costs INR 120, a wasted rider dispatch. A flag on an order that
+would have been completed (false positive) costs INR 15, a proactive confirmation call. The expected cost is
+(120 x false negatives + 15 x false positives) / number of orders, scaled to INR per 1,000 orders.
+
+**Selection on training data only.** The chosen model of task 12 (default logistic regression) produced
+out-of-fold probabilities on the training set with the same 5-fold stratified cross-validation (seed 42).
+Thresholds from 0.05 to 0.95 in steps of 0.01 (91 values) were swept, and the threshold with the lowest expected
+cost was selected (ties go to the lowest threshold). The test set played no part in the choice.
+
+| Training out-of-fold result | Value |
+|---|---|
+| Selected threshold | 0.12 |
+| Expected cost at 0.12 | 5,719 INR per 1,000 orders |
+| Expected cost at 0.50 | 7,469 INR per 1,000 orders |
+| Theoretical threshold for a calibrated model, 15 / (15 + 120) | 0.111 |
+
+The selected value is close to the theoretical one, because a calibrated model should flag an order as soon as its
+cancellation probability exceeds the cost ratio. The threshold is saved in `models/cancel_threshold.json`.
+
+**Test set, fixed threshold (single evaluation).**
+
+| Threshold | Cost (INR per 1,000 orders) | Precision | Recall | TN | FP | FN | TP | Orders flagged |
+|---|---|---|---|---|---|---|---|---|
+| Chosen (0.12) | 5,230 | 0.2478 | 0.5414 | 1977 | 258 | 72 | 85 | 343 |
+| Default (0.50) | 7,224 | 0.6364 | 0.0892 | 2227 | 8 | 143 | 14 | 22 |
+
+For reference on the test set, flagging nobody costs 7,876 and flagging every order costs 14,015 INR per 1,000
+orders. The chosen threshold is 1,994 INR per 1,000 orders cheaper than the default 0.5 (27.6 percent lower) and
+2,646 cheaper than flagging nobody (33.6 percent lower). At 0.5 the model flags almost nothing, because a rare event
+seldom reaches a probability of 0.5; the lower threshold trades many cheap false alarms for fewer expensive misses.
+The out-of-fold cost (5,719) and the test cost (5,230) come from different orders, and the test set holds only 157
+cancellations, so its cost is a noisy estimate.
+
+### Task 15 (Stage 2): Explanation with SHAP
+
+The tree-based candidate is the XGBoost model of task 12 (approach e). It was not the best approach by PR-AUC, so it
+was fitted again on the whole training set for this task. SHAP values come from `shap.TreeExplainer`, are computed
+for the 2,392 test orders and are in log-odds units: a positive value pushes the model's cancellation score up, a
+negative value pushes it down. Because of the class weighting, the model's scores are inflated compared with the true
+cancellation rate (the base value 0.1201 in log-odds corresponds to an average risk score of 0.5300, against a real
+rate of 0.0656), so they are called risk scores and are not calibrated probabilities.
+
+**Global importance: the five features with the highest mean absolute SHAP value (test set)**
+
+| Rank | Feature | Mean absolute SHAP value |
+|---|---|---|
+| 1 | `rider_load` | 0.5020 |
+| 2 | `distance_km` | 0.4832 |
+| 3 | `order_value_inr` | 0.4631 |
+| 4 | `payment_mode` = cod | 0.4347 |
+| 5 | `promo_used` | 0.2461 |
+
+**Three test orders.** For XGBoost the raw output is the log-odds margin, not the probability, so the additivity
+check compares base value plus the sum of the SHAP values with `predict(X, output_margin=True)`. The assertion
+(difference below 1e-4) passed for all three orders.
+
+| Order | Actual | Risk score | Raw margin | Base value + sum of SHAP values | Difference | Top three contributions |
+|---|---|---|---|---|---|---|
+| 107570 (highest risk) | cancelled | 0.9609 | 3.2005 | 0.1201 + 3.0804 = 3.2005 | 3.89e-07 | `distance_km` = 10.66 (+0.904); heavy rain (+0.831); cash on delivery (+0.595) |
+| 106103 (near the median) | not cancelled | 0.2634 | -1.0285 | 0.1201 - 1.1486 = -1.0285 | 5.32e-07 | not cash on delivery (-0.439); `order_value_inr` = 595 (-0.353); promo used (-0.330) |
+| 104882 (lowest risk) | not cancelled | 0.0083 | -4.7854 | 0.1201 - 4.9056 = -4.7854 | 1.41e-06 | `distance_km` = 0.40 (-1.526); `rider_load` = 0 (-1.237); `order_value_inr` = 426 (-0.989) |
+
+In plain language for an operations manager:
+
+- Order 107570 is very likely to be cancelled: the customer lives about 10.7 km away, the order is made in heavy rain
+  and it is paid in cash, and these three factors together push the risk far above that of an average order.
+- Order 106103 is an ordinary order with a below-average risk: the customer pays online, the basket is moderate and a
+  promo was used, which all pull the risk down.
+- Order 104882 is almost certain to be completed: the customer is only 0.4 km away, the rider has no other orders and
+  the basket is small, so every main factor lowers the risk.
+
+### Task 16 (Stage 2): Saved pipeline and threshold
+
+The final cancellation pipeline is the approach chosen in task 12 (default logistic regression) fitted on the whole
+training set: the feature builder, imputation, scaling, one-hot encoding with `drop="first"` and the model. It is
+saved with `joblib.dump(final_cancel, "models/cancel_pipeline.joblib", compress=3)`.
+
+| Item | Value |
+|---|---|
+| Pipeline file | `models/cancel_pipeline.joblib` |
+| Size | 0.003 MB (limit 25 MB) |
+| SHA-256 | `1cd31d65028b7cfc8c3c7f9e62e7197052d1b1cd5ef24257ead8fbdc27dc221d` |
+| Steps | `build_features`, `prep`, `model` |
+| First step | `build_features`, as in Stage 1 task 2 |
+| Threshold file | `models/cancel_threshold.json` (threshold 0.12) |
+
+The saved file was loaded again and predicted five test rows with no missing value; the probabilities (0.0211, 0.2197,
+0.0102, 0.0075, 0.5492) equal those of the in-memory pipeline to within 1e-9. At the saved threshold of 0.12 these
+five orders are flagged as 0, 1, 0, 0, 1, against actual outcomes 0, 0, 0, 0, 1. The reloaded pipeline with the saved
+threshold also reproduces the task 14 test result exactly (5,230 INR per 1,000 orders).
+
+**Final model on the test set** (reporting figures; nothing was chosen from them)
+
+| Metric | Value |
+|---|---|
+| Precision-recall AUC | 0.3272 (no-skill value 0.0656; twice the positive rate is 0.1313) |
+| ROC-AUC | 0.8086 |
+| Cost at the saved threshold 0.12 | 5,230 INR per 1,000 orders (flag nobody: 7,876; default 0.5: 7,224) |
+| Precision and recall at the saved threshold | 0.2478 and 0.5414 |
+| Orders flagged | 343 of 2,392 |
+
+The precision-recall AUC is at least twice the positive rate. It is higher than the cross-validated 0.2597, but the
+test set holds only 157 cancellations, so a single test figure is noisy and should not be read as an improvement.
+The serving feature list in Part E follows the leakage register of task 10. A model file is a pickle and can run
+arbitrary code when loaded, so a model file from an untrusted source must never be loaded.
+
+### Part B outputs so far
+
+`reports/partB_eta_model.md`, `reports/partB_cancel_risk.md`, `experiments/experiment_log.csv`,
+`models/eta_pipeline.joblib`, `models/cancel_pipeline.joblib`, `models/cancel_threshold.json`.
+
+### Part B reproduction commands
+
+Run from the repository root with `PYTHONPATH=.` set (PowerShell: `$env:PYTHONPATH="."`), after the Part A
+commands. Each script rebuilds its report and takes several minutes because of cross-validation and tuning. The
+cancellation script needs `imbalanced-learn`, `xgboost` and `shap` from `requirements.txt`:
+
+```bash
+python scripts/partB_eta.py
+python scripts/partB_cancel.py
+```
+
+**Still to do:** Stage 3 of Part B (the PyTorch neural-network challenger, tasks 17 to 21), then Parts C, D and E.

@@ -1,0 +1,7 @@
+{
+  "threshold": 0.12,
+  "cost_false_negative_inr": 120,
+  "cost_false_positive_inr": 15,
+  "chosen_model": "(a) Logistic regression, default",
+  "selected_on": "training out-of-fold probabilities, 5-fold, seed 42"
+}

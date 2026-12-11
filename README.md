@@ -649,3 +649,149 @@ python scripts/partB_cancel.py
 ```
 
 **Still to do:** Stage 3 of Part B (the PyTorch neural-network challenger, tasks 17 to 21), then Parts C, D and E.
+
+### Task 17 (Stage 3): Model definition
+
+The network predicts the same event as Stage 2 (`cancelled` = 1) from the same inputs. It reuses the fitted
+preprocessing of the saved Stage 2 pipeline (`models/cancel_pipeline.joblib`: `build_features`, imputation, scaling,
+one-hot encoding with `drop="first"`), converted to dense float32 arrays, so both models see identical features
+(31 columns). That preprocessing was fitted on the training set only and uses no labels. All random seeds are 42.
+
+`CancelMLP` subclasses `nn.Module`. Each hidden linear layer is followed by batch normalisation and then a ReLU; the
+output layer has neither. All three linear layers use He (Kaiming) normal initialisation with zero biases, because a
+ReLU zeroes about half of its inputs, and a weight variance of 2 / fan-in keeps the size of the signal stable from
+layer to layer.
+
+| Layer | Shape | Parameters |
+|---|---|---|
+| Linear 1 | 31 to 64 | 2,048 |
+| BatchNorm 1 | 64 | 128 |
+| ReLU | 64 | 0 |
+| Linear 2 | 64 to 32 | 2,080 |
+| BatchNorm 2 | 32 | 64 |
+| ReLU | 32 | 0 |
+| Linear 3 (output, raw logit) | 32 to 1 | 33 |
+
+**Parameter count, two ways.** By formula, the linear layers have 4,161 parameters (inputs times outputs plus biases,
+summed) and the two batch-norm layers have 192 (a scale and a shift per unit; their running mean and variance are
+buffers, not trained parameters), a total of 4,353. The sum of `p.numel()` over `model.parameters()` is also 4,353,
+and the script asserts that the two are equal. As a check on the initialisation, the standard deviation of the
+first-layer weights is 1.025 times sqrt(2 / 31) and that of the second layer is 0.987 times sqrt(2 / 64), both close
+to 1.
+
+### Task 18 (Stage 3): Loss and optimiser
+
+- **Loss:** `nn.BCEWithLogitsLoss(pos_weight=...)`, the combined logits version of a sigmoid output with binary
+  cross-entropy, which is more stable numerically than a separate sigmoid followed by `BCELoss`. The network outputs
+  raw logits and the probability is `sigmoid(logit)`.
+- **Class weighting:** the positive class is weighted by the number of negatives per positive in the network's
+  training part, 7,153 / 501 = 14.277, so a cancelled order counts about as much in the loss as 14 completed orders.
+  The side effect is that the predicted probabilities are inflated compared with the true cancellation rate (6.5
+  percent), so a decision threshold has to be chosen on held-out predictions (task 21).
+- **Optimiser:** `torch.optim.Adam` with an initial learning rate of 0.001.
+- **Hand check:** for the first 256 training orders the weighted loss is -mean( weight x y x log(p) +
+  (1 - y) x log(1 - p) ). The library gives 1.629581 and the formula gives 1.629581; the script asserts that they
+  agree to within 1e-5.
+
+### Task 19 (Stage 3): Training loop
+
+- **Validation split:** 20 percent of the training set, stratified on `cancelled`, seed 42: 7,654 orders (501
+  cancelled) for training the network and 1,914 orders (125 cancelled) for validation. The test set is not used
+  until task 21, and never to choose anything.
+- **DataLoader:** mini-batches of 256 with shuffling on (a seeded generator), over the training part only.
+- **Five steps per batch, in this order:** `optimizer.zero_grad()`, the forward pass `model(xb)`, the loss
+  `criterion(logits, yb)`, the backward pass `loss.backward()` and the optimiser step `optimizer.step()`.
+- **Evaluation:** `model.eval()` (batch normalisation uses its running statistics) inside `torch.no_grad()`, so no
+  gradients are tracked. The metric is the precision-recall AUC of the validation orders.
+
+### Task 20 (Stage 3): Scheduler, early stopping and checkpoint
+
+- **Scheduler:** `ReduceLROnPlateau` on the validation PR-AUC (mode max, factor 0.5, patience 3): the learning rate is
+  halved when the validation PR-AUC has not improved for 4 epochs. It started at 0.001; it was halved to 0.0005 after
+  epoch 17.
+- **Early stopping:** on the validation PR-AUC with patience 8 and a cap of 60 epochs. Training stopped at epoch 21,
+  after 8 epochs without improvement (epochs 14 to 21). The best epoch was 13 with a validation PR-AUC of 0.2775.
+  This value is the maximum over the epochs of the same validation set that selected it, so it is slightly
+  optimistic.
+
+| Epoch | Training loss | Validation loss | Validation PR-AUC | Learning rate | Note |
+|---|---|---|---|---|---|
+| 1 | 1.3684 | 1.1598 | 0.1744 | 0.001 | best so far, weights saved |
+| 4 | 1.0812 | 1.0610 | 0.2617 | 0.001 | lowest validation loss |
+| 9 | 0.9696 | 1.0707 | 0.2765 | 0.001 | best so far, weights saved |
+| 13 | 0.9121 | 1.0925 | 0.2775 | 0.001 | best epoch, weights saved |
+| 17 | 0.8688 | 1.1210 | 0.2695 | 0.001 | learning rate reduced to 0.0005 |
+| 21 | 0.8342 | 1.1412 | 0.2653 | 0.0005 | early stopping |
+
+The table shows selected epochs; the report has all 21. The training loss keeps falling (1.37 to 0.83) while the
+validation loss is lowest at epoch 4 and then rises to 1.14, a sign of overfitting. The ranking quality (PR-AUC)
+stays flat around 0.27, which is why early stopping watches the PR-AUC and why the saved weights come from epoch 13,
+not from the last epoch.
+
+- **Checkpoint:** the best weights were saved with `torch.save(model.state_dict(), "models/cancel_mlp.pt")`, loaded
+  into a freshly constructed `CancelMLP`, and the logits on the validation set were compared with those of the
+  best-epoch model: the largest absolute difference is 0.00e+00, and the script asserts that it is below 1e-6.
+
+### Task 21 (Stage 3): Comparison with the Stage 2 model (test set)
+
+Both models were evaluated once on the test set (2,392 orders, 157 cancelled) with the same cost rule: a missed
+cancellation costs INR 120 and an unnecessary confirmation call costs INR 15. No threshold was chosen on the test set.
+
+- **Stage 2 model:** the saved logistic regression pipeline with the saved threshold 0.12, chosen by lowest expected
+  cost on training out-of-fold probabilities (9,568 orders).
+- **Neural network:** the best-epoch weights with a threshold of 0.67, chosen by lowest expected cost on the
+  validation predictions (1,914 orders, 125 cancelled; sweep 0.05 to 0.95 in steps of 0.01; validation cost 5,368 INR
+  per 1,000 orders). Its threshold is much higher than 0.12 because the positive-class weight inflates its
+  probabilities.
+
+| Model | Threshold | PR-AUC | Recall | Precision | Cost (INR per 1,000 orders) | Orders flagged | TN / FP / FN / TP |
+|---|---|---|---|---|---|---|---|
+| Logistic regression (Stage 2) | 0.12 | 0.3272 | 0.5414 | 0.2478 | 5,230 | 343 | 1977 / 258 / 72 / 85 |
+| Neural network (Stage 3) | 0.67 | 0.3214 | 0.5159 | 0.2523 | 5,318 | 321 | 1995 / 240 / 76 / 81 |
+
+The ROC-AUC values are 0.8086 for the logistic regression and 0.7900 for the network. For reference, flagging nobody
+costs 7,876 and flagging every order costs 14,015 INR per 1,000 orders on this test set.
+
+**How to read the comparison.** The network was trained on 80 percent of the training set (7,654 orders) and its
+threshold comes from a smaller validation set, while the logistic regression used all 9,568 training orders, so the
+network's threshold is the noisier of the two. The test set holds only 157 cancellations, so small differences in
+precision, recall or cost are not reliable. The decision rule was fixed before the comparison: a cost difference below
+5 percent counts as noise, and in a tie the simpler, more interpretable model is preferred. The cost difference is
+-1.7 percent (negative means the network is more expensive), so the two models are tied.
+
+**Recommendation (93 words).** Serve the logistic regression. Accuracy: the two are practically tied: PR-AUC 0.327
+against 0.321 and cost 5230 against 5318 INR per 1,000 orders, a difference of 1.7% that is within the noise of 157
+test cancellations. Interpretability: the logistic regression's coefficients can be read directly, while the network
+needs a post-hoc explainer such as SHAP. Operating cost: its file is 0.003 MB and needs only scikit-learn, while the
+network needs the PyTorch runtime and a threshold fitted on only 1914 validation orders; it flags 343 of 2392 orders
+against 321 for the network.
+
+### Part B summary
+
+| Model | What is served | File |
+|---|---|---|
+| Delivery time (ETA) | Lasso regression, alpha 0.01, test RMSE 4.9148 min (baseline 14.750 min) | `models/eta_pipeline.joblib` |
+| Cancellation risk | logistic regression with the cost-based threshold 0.12, test PR-AUC 0.3272, cost 5,230 INR per 1,000 orders | `models/cancel_pipeline.joblib` and `models/cancel_threshold.json` |
+| Neural network challenger | not served (practically tied with the logistic regression, harder to run and explain) | `models/cancel_mlp.pt` |
+
+### Part B outputs
+
+`reports/partB_eta_model.md`, `reports/partB_cancel_risk.md`, `reports/partB_neural_challenger.md`,
+`experiments/experiment_log.csv`, `models/eta_pipeline.joblib`, `models/cancel_pipeline.joblib`,
+`models/cancel_threshold.json`, `models/cancel_mlp.pt`.
+
+### Part B reproduction commands
+
+Run from the repository root with `PYTHONPATH=.` set (PowerShell: `$env:PYTHONPATH="."`), after the Part A commands.
+Each script rebuilds its report. The cancellation script needs `imbalanced-learn`, `xgboost` and `shap`, and the
+neural-network script needs PyTorch (CPU build) and the file `models/cancel_pipeline.joblib` written by the previous
+command; all are listed in `requirements.txt`:
+
+```bash
+python scripts/partB_eta.py
+python scripts/partB_cancel.py
+python scripts/partB_neural.py
+```
+
+**Still to do:** Part C (segmentation, anomaly detection, recommender), Part D (support assistant) and Part E
+(serving, MLOps, responsible AI).

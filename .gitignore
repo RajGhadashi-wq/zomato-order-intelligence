@@ -2,4 +2,5 @@
 __pycache__/
 chroma_store/
 logs/predictions.jsonl
+logs/llm_cache.json
 *.ipynb

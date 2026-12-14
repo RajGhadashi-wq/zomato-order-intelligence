@@ -456,8 +456,7 @@ python scripts/partB_eta.py
 python scripts/partB_cancel.py
 ```
 
-**Still to do in Part B:** Stage 2 tasks 12 to 16 (resampling inside cross-validation, trees and pruning, a
-cost-based threshold, SHAP, the saved cancellation pipeline) and Stage 3 (the PyTorch challenger).
+
 
 ### Task 12 (Stage 2): Resampling inside the validation loop
 
@@ -648,7 +647,7 @@ python scripts/partB_eta.py
 python scripts/partB_cancel.py
 ```
 
-**Still to do:** Stage 3 of Part B (the PyTorch neural-network challenger, tasks 17 to 21), then Parts C, D and E.
+
 
 ### Task 17 (Stage 3): Model definition
 
@@ -793,8 +792,7 @@ python scripts/partB_cancel.py
 python scripts/partB_neural.py
 ```
 
-**Still to do:** Part C (segmentation, anomaly detection, recommender), Part D (support assistant) and Part E
-(serving, MLOps, responsible AI).
+
 
 ## Part C: Customer segmentation, anomaly detection and restaurant recommendation
 
@@ -968,4 +966,109 @@ commands (it reads the imputed files that Part A writes):
 python scripts/partC_customer_intelligence.py
 ```
 
-**Still to do:** Part D (support assistant) and Part E (serving, MLOps and responsible AI).
+## Part D: Support assistant
+
+**Goal.** Route customer tickets, answer policy questions from the help-centre corpus without inventing anything,
+refuse what the corpus cannot support, resist manipulation and measure the assistant honestly. Everything runs on free
+local resources. The callable functions are importable modules: `app/llm.py` (local language model with an answer
+cache), `app/triage.py` (ticket classifier) and `app/retrieval.py` (embeddings and the ChromaDB index). The runnable
+scripts are `scripts/partD_support_assistant.py` (builds the report) and `scripts/partD_build_index.py` (rebuilds the
+vector store), and the report is `reports/partD_support_assistant.md`.
+
+**Free-path choices so far.** Language model: `Qwen/Qwen2.5-0.5B-Instruct` run through Hugging Face `transformers` on
+CPU in float32 with greedy decoding (the real model ran on this machine, so the deterministic stub was not needed; the
+stub is still available with the environment variable `USE_STUB=1`). Embedding model:
+`sentence-transformers/all-MiniLM-L6-v2` (384 dimensions, not the TF-IDF fallback). Vector store: ChromaDB, in-process
+with local persistence. The cross-encoder and Docker choices are added with tasks 3 and Part E.
+
+### Task 1 (Part D): Prompt-engineered ticket triage
+
+**Prompts.** `prompts/triage_zero_shot.txt` and `prompts/triage_few_shot.txt` each contain an explicit role, the task,
+the six allowed labels (delivery_delay, refund, wrong_item, payment_failure, food_quality, account), the constraint to
+give exactly one label, and the output format (a JSON object with one key, `category`). The few-shot prompt adds six
+worked examples, one per category, in a random but fixed order (seed 42). The placeholder `<<TICKET>>` is replaced by
+the ticket text.
+
+**The few-shot examples are not in the evaluation sample.** The 600 tickets are built from only 30 base complaints with
+different endings, so only 172 distinct texts exist, and the 100 evaluation tickets cover 78 of them. The examples were
+chosen by comparing text strings, not ticket ids: for each category one text was picked from those that occur in no
+evaluation ticket (the script asserts that at least 11 such texts exist in every category and that none of the six
+examples is among the evaluation texts). The six examples are `received a different dish very disappointed`,
+`found a hair in my food very disappointed`, `delivery time keeps increasing please help`,
+`please refund the amount for this order`, `money was deducted but order failed very disappointed` and
+`want to delete my account order placed yesterday`.
+
+**Classifier.** `classify_ticket(text, prompt)` in `app/triage.py` runs the model with deterministic greedy decoding
+(`do_sample=False`), parses the JSON object, validates that the label is one of the six, and counts anything
+unparsable or invalid as an error. Model answers are cached in `logs/llm_cache.json` (ignored by git) purely to make
+reruns fast; the key contains the model name, the length limit and the full prompt, so a cache hit equals a
+recomputation.
+
+**Evaluation** on the same 100 tickets, `tickets.sample(100, random_state=42)`, for both prompts (about 2 seconds
+per ticket on CPU):
+
+| Prompt | Accuracy | Invalid-output rate |
+|---|---|---|
+| Zero-shot | 0.72 | 0.00 (0 of 100) |
+| Few-shot | 0.93 | 0.00 (0 of 100) |
+
+| Category | Zero-shot precision | Zero-shot recall | Few-shot precision | Few-shot recall | Tickets in the sample |
+|---|---|---|---|---|---|
+| delivery_delay | 1.000 | 0.556 | 0.889 | 0.889 | 18 |
+| refund | 1.000 | 0.923 | 1.000 | 1.000 | 13 |
+| wrong_item | 0.474 | 1.000 | 0.938 | 0.833 | 18 |
+| payment_failure | 0.800 | 0.870 | 0.958 | 1.000 | 23 |
+| food_quality | 0.700 | 0.467 | 0.938 | 1.000 | 15 |
+| account | 1.000 | 0.385 | 0.846 | 0.846 | 13 |
+
+The two 6 by 6 confusion matrices (as Markdown tables) are in `reports/partD_support_assistant.md`.
+
+**What the few-shot examples changed.** Accuracy rose from 0.72 to 0.93. Compared with the zero-shot prompt, the
+examples corrected 25 tickets and broke 4, a net gain of 21. The zero-shot model used `wrong_item` as a catch-all: its
+precision is 0.474 (about 38 predictions for 18 real cases) while its recall is 1.000, and the recall of
+`delivery_delay` (0.556), `food_quality` (0.467) and `account` (0.385) suffered. The recall that moved most was that of
+`food_quality` (0.467 to 1.000). Neither prompt produced an invalid output. The examples come from the same 30 base
+complaints as the evaluation tickets (only the endings differ), so the few-shot accuracy is optimistic for tickets
+with entirely new wording.
+
+### Task 2 (Part D): Retrieval index
+
+**Indexed strings.** `data/help_center.json` holds 18 policy documents. Every retriever and the guardrail of task 4
+index each document as the string `"<doc_id>: <text>"`, for example `ZPOL-GC-04: Gift cards are valid for 12 months
+from the date of purchase and cannot be exchanged for cash.`, because customers quote policy identifiers and the
+identifier is part of what they search for.
+
+**Embeddings.** `sentence-transformers/all-MiniLM-L6-v2` with `normalize_embeddings=True` for documents and for
+queries. Assertions in `build_index()` check that the document matrix has shape (18, 384) and that every vector has unit
+length (the largest deviation of a vector norm from 1 must be below 1e-6).
+
+**Chunk size.** The longest policy text alone has **130** characters (`ZPOL-RF-02`) and the longest indexed string has
+**142** characters. Both are far below 300, so with a chunk size of 300 a recursive character splitter returns exactly
+one chunk per document (asserted for all 18 documents). Every document is indexed whole, one vector per policy, and
+nothing is cut in the middle of a rule.
+
+**Vector store.** A persisted ChromaDB collection (`chroma_store/`, collection `help_center`) created with cosine
+distance (`configuration={"hnsw": {"space": "cosine"}}`; Chroma's default is squared Euclidean distance, not cosine).
+Each document carries the metadata `category`, the two letters after `ZPOL-` (RF, DL, PY, AC, QL, PR, SF, GC, RP).
+Chroma returns a distance, and similarity = 1 - distance for a cosine collection (with the default space and
+unit-length vectors it would be 1 - distance / 2); the script asserts that the similarity computed directly from the
+vectors equals 1 - the returned distance. The collection holds 18 documents. The folder `chroma_store/` is listed in
+`.gitignore`, and `python scripts/partD_build_index.py` rebuilds it with one command.
+
+**Query restricted by metadata.** The query "How long until I get my money back for a cancelled order?" was run with
+`where={"category": "RF"}` (refund policies only), and the script asserts that every returned document is a
+`ZPOL-RF-` policy. The collection count and the filtered result table (distance, similarity and indexed string) are in
+`reports/partD_support_assistant.md`.
+
+### Part D reproduction commands so far
+
+Run from the repository root with `PYTHONPATH=.` set (PowerShell: `$env:PYTHONPATH="."`). The first run downloads the
+models from Hugging Face (about 1.3 GB in total), and without a cache the 200 triage calls take about 7 minutes:
+
+```bash
+python scripts/partD_build_index.py
+python scripts/partD_support_assistant.py
+```
+
+**Still to do in Part D:** tasks 3 to 6 (four retrieval strategies, grounded answers with a similarity-threshold
+guardrail, input and output guardrails, evaluation of the assistant), and then Part E.

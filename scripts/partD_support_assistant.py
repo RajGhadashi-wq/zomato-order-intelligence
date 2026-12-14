@@ -237,6 +237,155 @@ For comparison, the same query without the filter returns the top 3 documents {[
 {[round(h[1], 4) for h in hits_all]}).
 """)
 
+# ---------------- Task 3: retrieval strategies and measurement ----------------
+from app.retrievers import (CE_MODEL, METHODS, RRF_K, _bm25, bm25_search, ce_available, hybrid_query, rerank,
+                            tokenize)
+
+assert tokenize("ZPOL-GC-04") == ["zpol", "gc", "04"]
+with open("data/golden_set.json", encoding="utf-8") as f:
+    golden = json.load(f)
+assert len(golden) == 16
+by_id = dict(zip([d["doc_id"] for d in corpus], strings))
+
+
+def rank_of(hits, doc_id):
+    ids = [h[0] for h in hits[:10]]
+    return ids.index(doc_id) + 1 if doc_id in ids else None
+
+
+per_q, ranks = [], {m: [] for m in METHODS}
+for g in golden:
+    q = g["question"]
+    dense_hits = dense_query(q, n=10)
+    bm_hits = bm25_search(q, n=10)
+    hyb_hits = hybrid_query(q, n=10, k=RRF_K)
+    hits = {"Dense": dense_hits, "BM25": bm_hits, "Hybrid (RRF)": hyb_hits, "Hybrid + cross-encoder": rerank(q, hyb_hits)}
+    per_q.append(hits)
+    for m in METHODS:
+        ranks[m].append(rank_of(hits[m], g["expected_doc_id"]))
+
+# check the fusion formula by hand on the first question
+top = per_q[0]["Hybrid (RRF)"][0]
+r_d, r_b = rank_of(per_q[0]["Dense"], top[0]), rank_of(per_q[0]["BM25"], top[0])
+manual = (1 / (RRF_K + r_d) if r_d else 0.0) + (1 / (RRF_K + r_b) if r_b else 0.0)
+assert abs(manual - top[1]) < 1e-12, "reciprocal rank fusion score differs from the formula"
+
+hit3 = {m: sum(1 for r in ranks[m] if r is not None and r <= 3) / len(golden) for m in METHODS}
+mrr = {m: sum(1 / r for r in ranks[m] if r) / len(golden) for m in METHODS}
+cell = lambda r: "-" if r is None else str(r)
+print("rank of the expected document in the top 10 ('-' = not in the top 10):")
+print("  #  expected     " + "  ".join(f"{m[:12]:>12}" for m in METHODS))
+for i, g in enumerate(golden, start=1):
+    print(f" {i:2d}  {g['expected_doc_id']:11s} " + "  ".join(f"{cell(ranks[m][i - 1]):>12}" for m in METHODS))
+for m in METHODS:
+    print(f"{m}: Hit Rate@3 {hit3[m]:.4f} ({round(hit3[m] * 16)} of 16) | MRR {mrr[m]:.4f}")
+best = max(METHODS, key=lambda m: (mrr[m], hit3[m], -METHODS.index(m)))       # ties: the simpler (earlier) method
+print("best retriever by MRR:", best)
+os.makedirs("experiments", exist_ok=True)
+with open("experiments/retrieval_eval.json", "w", encoding="utf-8") as f:
+    json.dump({"best": best, "hit_rate_at_3": hit3, "mrr": mrr, "ranks": ranks}, f, indent=2)
+
+# ---- two failure analyses, with the evidence computed from the data ----
+STOP = set("a an the is are was were do does did i my me we you your can could to of for on in at by and or it its be get "
+           "got what which how when until from with if there no not all one than after before this that have has had so "
+           "but as into about".split())
+
+
+def content(text):
+    return {w for w in tokenize(text) if w not in STOP}
+
+
+bm_index = _bm25()[0]
+pairs = sorted(((99 if ranks[m][qi] is None else ranks[m][qi], qi, m) for qi in range(len(golden)) for m in METHODS),
+               key=lambda t: (-t[0], t[1], METHODS.index(t[2])))
+failures = [p for p in pairs if p[0] > 3]
+picked, used = [], set()
+for p in (failures if failures else pairs) + pairs:                           # two different questions, worst first
+    if p[1] not in used:
+        picked.append(p)
+        used.add(p[1])
+    if len(picked) == 2:
+        break
+
+
+def analyse(rank_value, qi, method):
+    g = golden[qi]
+    q, exp = g["question"], g["expected_doc_id"]
+    q_words, exp_words = content(q), content(by_id[exp])
+    shared = sorted(q_words & exp_words)
+    rare = [w for w in shared if bm_index.df.get(w, 0) <= 2]
+    where = {m: ranks[m][qi] for m in METHODS}
+    fixers = [m for m in METHODS if m != method and where[m] is not None and where[m] <= 3]
+    state = "is not retrieved in the top 10" if rank_value == 99 else f"is ranked {rank_value}"
+    if not shared:
+        cause = ("vocabulary mismatch: the question and the policy share no content word, so keyword matching has "
+                 "nothing to match and only meaning-based retrieval can bridge the gap")
+    elif rare and method in ("Dense", "Hybrid + cross-encoder") and where["BM25"] is not None and where["BM25"] <= 3:
+        cause = (f"missing exact term: the question contains the rare term(s) {', '.join(rare)}, which occur in at most "
+                 f"two policies; the embedding blurs them while keyword matching keeps them")
+    elif rare:
+        cause = (f"missing exact term: the only overlap between the question and the policy is {', '.join(shared)}, "
+                 f"and the retriever does not weight it enough against other documents")
+    else:
+        cause = (f"vocabulary mismatch: the question shares only the common word(s) {', '.join(shared)} with the policy, "
+                 f"so other documents match as well or better")
+    if fixers:
+        fix = (f"{' and '.join(fixers)} place(s) the expected document in the top 3 "
+               f"(ranks {', '.join(str(where[m]) for m in fixers)}), so that retriever fixes this case")
+    else:
+        extra = sorted(q_words - exp_words)[:4]
+        fix = ("none of the four retrievers places it in the top 3; an alias list that maps the customer's words "
+               f"({', '.join(extra)}) to the policy wording, or a query-rewrite step, would fix it")
+    ranks_txt = "; ".join(f"{m}: {cell(where[m])}" for m in METHODS)
+    return (f"**Question {qi + 1}:** \"{q}\" (expected `{exp}`). With **{method}** the expected document {state} "
+            f"(ranks of the four retrievers: {ranks_txt}).\n\n- **Cause:** {cause}.\n- **Fix:** {fix}.")
+
+
+analyses = [analyse(r, qi, m) for r, qi, m in picked]
+for a in analyses:
+    print(a.replace("**", ""))
+
+rank_md = ("| # | Question | Expected document | Dense | BM25 | Hybrid (RRF) | Hybrid + cross-encoder |\n"
+           "|---|---|---|---|---|---|---|\n" + "\n".join(
+               f"| {i} | {g['question']} | {g['expected_doc_id']} | " + " | ".join(cell(ranks[m][i - 1]) for m in METHODS) + " |"
+               for i, g in enumerate(golden, start=1)))
+metric_md = ("| Retriever | Hit Rate at 3 | Mean Reciprocal Rank |\n|---|---|---|\n" + "\n".join(
+    f"| {m} | {hit3[m]:.4f} ({round(hit3[m] * 16)} of 16) | {mrr[m]:.4f} |" for m in METHODS))
+ce_note = "" if ce_available() else (" The cross-encoder could not be loaded on this machine, so row (d) is identical to "
+                                     "row (c).")
+cases = ("two lowest-ranked cases" if not failures else "questions where a retriever places the expected document outside the top 3")
+
+report.append(f"""## Task 3: Retrieval strategies and measurement
+
+Four retrievers were compared over the {len(strings)} indexed strings (`<doc_id>: <text>`), on the 16 questions of
+`data/golden_set.json`, each with one expected document.
+
+- **(a) Dense:** cosine similarity between the normalised query and document embeddings (the Chroma collection of task 2).
+- **(b) BM25:** Okapi BM25 with k1 = 1.5 and b = 0.75 (term frequency, inverse document frequency
+  ln(1 + (N - df + 0.5) / (df + 0.5)) and document-length normalisation), implemented in `app/retrievers.py`. The text
+  is tokenised with `re.findall(r"[a-z0-9]+", text.lower())`, so `ZPOL-GC-04` becomes `{"`, `".join(tokenize("ZPOL-GC-04"))}`
+  (a whitespace split would keep it as one token that no query matches). Only documents with a positive score are returned.
+- **(c) Hybrid:** reciprocal rank fusion of the top 10 of (a) and the top 10 of (b), score = 1 / ({RRF_K} + rank from
+  dense) + 1 / ({RRF_K} + rank from BM25), with k = {RRF_K}; a document missing from one list contributes 0 for it. The script
+  checks the formula by hand on the first question.
+- **(d) Hybrid + cross-encoder:** the hybrid top 10 re-ordered by the cross-encoder `{CE_MODEL}`.{ce_note}
+
+**Rank of the expected document** (from the top 10; "-" means it is not in the top 10):
+
+{rank_md}
+
+**Hit Rate at 3** (share of questions whose expected document is in the top 3) and **Mean Reciprocal Rank** (the mean of
+1 / rank, with 0 for a miss), computed from the table above:
+
+{metric_md}
+
+The best retriever by MRR is **{best}** (ties go to the simpler method); the assistant of task 4 uses it.
+
+**Failure analyses** ({cases}):
+
+{chr(10).join(analyses)}
+""")
+
 # --- write report (keep this block at the bottom) ---
 with open("reports/partD_support_assistant.md", "w", encoding="utf-8") as f:
     f.write("\n".join(report))

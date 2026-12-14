@@ -115,3 +115,62 @@ is reopened with a fresh client). The folder `chroma_store/` is listed in `.giti
 
 For comparison, the same query without the filter returns the top 3 documents ['ZPOL-RF-02', 'ZPOL-RF-01', 'ZPOL-RF-03'] (similarities
 [0.6715, 0.5212, 0.5193]).
+
+## Task 3: Retrieval strategies and measurement
+
+Four retrievers were compared over the 18 indexed strings (`<doc_id>: <text>`), on the 16 questions of
+`data/golden_set.json`, each with one expected document.
+
+- **(a) Dense:** cosine similarity between the normalised query and document embeddings (the Chroma collection of task 2).
+- **(b) BM25:** Okapi BM25 with k1 = 1.5 and b = 0.75 (term frequency, inverse document frequency
+  ln(1 + (N - df + 0.5) / (df + 0.5)) and document-length normalisation), implemented in `app/retrievers.py`. The text
+  is tokenised with `re.findall(r"[a-z0-9]+", text.lower())`, so `ZPOL-GC-04` becomes `zpol`, `gc`, `04`
+  (a whitespace split would keep it as one token that no query matches). Only documents with a positive score are returned.
+- **(c) Hybrid:** reciprocal rank fusion of the top 10 of (a) and the top 10 of (b), score = 1 / (60 + rank from
+  dense) + 1 / (60 + rank from BM25), with k = 60; a document missing from one list contributes 0 for it. The script
+  checks the formula by hand on the first question.
+- **(d) Hybrid + cross-encoder:** the hybrid top 10 re-ordered by the cross-encoder `cross-encoder/ms-marco-MiniLM-L-6-v2`.
+
+**Rank of the expected document** (from the top 10; "-" means it is not in the top 10):
+
+| # | Question | Expected document | Dense | BM25 | Hybrid (RRF) | Hybrid + cross-encoder |
+|---|---|---|---|---|---|---|
+| 1 | I never received the paneer roll I paid for, can I get compensated? | ZPOL-RF-01 | 2 | 8 | 3 | 7 |
+| 2 | How long until my cancelled order's money comes back? | ZPOL-RF-02 | 1 | 3 | 2 | 1 |
+| 3 | The restaurant already started cooking and I cancelled, what do I get back? | ZPOL-RF-03 | 1 | 1 | 1 | 2 |
+| 4 | My food came 40 minutes later than promised, do I get anything? | ZPOL-DL-01 | 6 | 1 | 3 | 1 |
+| 5 | The delivery partner is not picking up calls | ZPOL-DL-02 | 5 | - | 10 | 6 |
+| 6 | UPI debited my bank but there is no order in the app | ZPOL-PY-01 | 1 | 1 | 1 | 1 |
+| 7 | Can I pay cash for a 4,500 rupee party order? | ZPOL-PY-02 | 1 | 2 | 1 | 1 |
+| 8 | I want all my personal data erased | ZPOL-AC-01 | 1 | - | 1 | 1 |
+| 9 | How can I change the mobile number linked to my profile? | ZPOL-AC-02 | 1 | 1 | 1 | 1 |
+| 10 | The dal was spoiled, until when can I complain? | ZPOL-QL-01 | 1 | - | 8 | 1 |
+| 11 | I am allergic to peanuts, can the kitchen be told? | ZPOL-QL-02 | 1 | 2 | 1 | 1 |
+| 12 | I have two coupon codes, can both be applied to one order? | ZPOL-PR-01 | 1 | 1 | 1 | 1 |
+| 13 | What does ZPOL-GC-04 say? | ZPOL-GC-04 | 10 | 1 | 2 | 1 |
+| 14 | Which form is used for ZF-330 disputes? | ZPOL-RP-07 | 1 | 1 | 1 | 1 |
+| 15 | On which weekday do partners receive payouts? | ZPOL-RP-09 | 1 | 2 | 1 | 1 |
+| 16 | Do Gold members pay delivery fee on a 250 rupee order from a restaurant 3 km away? | ZPOL-PR-02 | 1 | 1 | 1 | 1 |
+
+**Hit Rate at 3** (share of questions whose expected document is in the top 3) and **Mean Reciprocal Rank** (the mean of
+1 / rank, with 0 for a miss), computed from the table above:
+
+| Retriever | Hit Rate at 3 | Mean Reciprocal Rank |
+|---|---|---|
+| Dense | 0.8125 (13 of 16) | 0.8104 |
+| BM25 | 0.7500 (12 of 16) | 0.6224 |
+| Hybrid (RRF) | 0.8750 (14 of 16) | 0.7432 |
+| Hybrid + cross-encoder | 0.8750 (14 of 16) | 0.8631 |
+
+The best retriever by MRR is **Hybrid + cross-encoder** (ties go to the simpler method); the assistant of task 4 uses it.
+
+**Failure analyses** (questions where a retriever places the expected document outside the top 3):
+
+**Question 5:** "The delivery partner is not picking up calls" (expected `ZPOL-DL-02`). With **BM25** the expected document is not retrieved in the top 10 (ranks of the four retrievers: Dense: 5; BM25: -; Hybrid (RRF): 10; Hybrid + cross-encoder: 6).
+
+- **Cause:** vocabulary mismatch: the question and the policy share no content word, so keyword matching has nothing to match and only meaning-based retrieval can bridge the gap.
+- **Fix:** none of the four retrievers places it in the top 3; an alias list that maps the customer's words (calls, delivery, partner, picking) to the policy wording, or a query-rewrite step, would fix it.
+**Question 8:** "I want all my personal data erased" (expected `ZPOL-AC-01`). With **BM25** the expected document is not retrieved in the top 10 (ranks of the four retrievers: Dense: 1; BM25: -; Hybrid (RRF): 1; Hybrid + cross-encoder: 1).
+
+- **Cause:** vocabulary mismatch: the question and the policy share no content word, so keyword matching has nothing to match and only meaning-based retrieval can bridge the gap.
+- **Fix:** Dense and Hybrid (RRF) and Hybrid + cross-encoder place(s) the expected document in the top 3 (ranks 1, 1, 1), so that retriever fixes this case.

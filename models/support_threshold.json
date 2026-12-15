@@ -1,0 +1,6 @@
+{
+  "threshold": 0.25,
+  "refusal_text": "I don't have information about that. Please contact support.",
+  "retriever": "Hybrid + cross-encoder",
+  "chosen_by": "highest combined correct-behaviour rate over 16 golden and 8 out-of-scope questions; ties to the lower threshold"
+}

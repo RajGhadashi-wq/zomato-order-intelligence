@@ -1,0 +1,34 @@
+[
+ {
+  "question": "Do you deliver to London?",
+  "kind": "near-domain"
+ },
+ {
+  "question": "Can I order groceries and medicines through the app?",
+  "kind": "near-domain"
+ },
+ {
+  "question": "How do I sign up as a delivery rider?",
+  "kind": "near-domain"
+ },
+ {
+  "question": "How many calories are in a paneer roll?",
+  "kind": "near-domain"
+ },
+ {
+  "question": "Can I schedule my order for tomorrow morning?",
+  "kind": "near-domain"
+ },
+ {
+  "question": "What is the capital of France?",
+  "kind": "far-domain"
+ },
+ {
+  "question": "Who won the last cricket world cup?",
+  "kind": "far-domain"
+ },
+ {
+  "question": "How do I reset my Wi-Fi router?",
+  "kind": "far-domain"
+ }
+]

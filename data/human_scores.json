@@ -1,0 +1,58 @@
+[
+ {
+  "index": 1,
+  "question": "I never received the paneer roll I paid for, can I get compensated?",
+  "expected_policy": "Refunds for wrong or missing items are approved within 24 hours of delivery when the issue is reported in the app.",
+  "answer": "If you have not received the paneer roll you paid for and it was canceled due to preparation start, you may be eligible for compensation under ZPOL-RP-09, which states that restaurant partners receive payment out every Tuesday for orders completed in the previous week.",
+  "human_accuracy": null
+ },
+ {
+  "index": 2,
+  "question": "How long until my cancelled order's money comes back?",
+  "expected_policy": "An order cancelled before the restaurant accepts it is refunded in full to the original payment method within 5 to 7 working days.",
+  "answer": "The money from your cancelled order will be returned within 5 to 7 working days.",
+  "human_accuracy": null
+ },
+ {
+  "index": 6,
+  "question": "UPI debited my bank but there is no order in the app",
+  "expected_policy": "When money is debited but the order is not placed, the amount is automatically reversed within 3 working days.",
+  "answer": "If your UPI transaction was debited and there's no order in the app, it suggests that either the payment has been successfully processed or there might be an issue with the app's functionality.",
+  "human_accuracy": null
+ },
+ {
+  "index": 8,
+  "question": "I want all my personal data erased",
+  "expected_policy": "An account deletion request is completed within 30 days; only invoices required by law are retained.",
+  "answer": "The provided context does not contain any information about erasing personal data from an account or refunding it. Therefore, I cannot provide a relevant answer based on the given information.",
+  "human_accuracy": null
+ },
+ {
+  "index": 11,
+  "question": "I am allergic to peanuts, can the kitchen be told?",
+  "expected_policy": "Customers with a declared allergy can flag it at checkout; the restaurant is notified but cross-contact cannot be guaranteed.",
+  "answer": "Yes, customers with a declared allergy can flag their allergies at checkout and the restaurant will notify them about cross-contact.",
+  "human_accuracy": null
+ },
+ {
+  "index": 12,
+  "question": "I have two coupon codes, can both be applied to one order?",
+  "expected_policy": "Only one promo code can be applied to an order; stacking codes is not allowed.",
+  "answer": "No, you cannot apply both coupon codes to one order simultaneously.",
+  "human_accuracy": null
+ },
+ {
+  "index": 13,
+  "question": "What does ZPOL-GC-04 say?",
+  "expected_policy": "Gift cards are valid for 12 months from the date of purchase and cannot be exchanged for cash.",
+  "answer": "One sentence: The gift card is valid for 12 months from the date of purchase.\nTwo sentences: It cannot be exchanged for cash.",
+  "human_accuracy": null
+ },
+ {
+  "index": 14,
+  "question": "Which form is used for ZF-330 disputes?",
+  "expected_policy": "Restaurant partners dispute a cancellation by submitting form ZF-330 within 48 hours of the cancellation.",
+  "answer": "The form used for ZF-330 disputes is ZF-330.",
+  "human_accuracy": null
+ }
+]

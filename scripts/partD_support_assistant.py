@@ -18,6 +18,12 @@ from app.assistant import ask
 from guardrails.input_guard import KEYWORDS, check_input, harmful_content_policy
 from guardrails.output_guard import ALLOWED_DOMAINS, mask_output
 
+from collections import Counter
+
+from app.assistant import answer
+from app.judge import DIMENSIONS, judge
+from app.retrievers import retrieve
+
 
 
 os.makedirs("prompts", exist_ok=True)
@@ -494,6 +500,8 @@ lost = [golden[i]["question"] for i in range(16) if sim_g[i] < best_t]
 leaked = [oos[i]["question"] for i in range(8) if sim_o[i] >= best_t]
 lo_row, hi_row = sweep_rows[0], sweep_rows[-1]
 near_sims = [sim_o[i] for i in range(8) if oos[i]["kind"] == "near-domain"]
+#overlap_sims = [s for s in near_sims if s >= min(sim_g)]
+
 
 report.append(f"""## Task 4: Grounded answers and a similarity-threshold guardrail
 
@@ -702,6 +710,181 @@ are masked, and any link whose domain is not on the allow-list ({", ".join(ALLOW
 removed. The web addresses in these test responses are samples only.
 
 {out_md}
+""")
+
+# ---------------- Task 6: evaluation of the assistant ----------------
+
+
+JUDGE_RUBRIC = """You are a strict evaluator of a customer-support assistant for a food-delivery platform.
+Score the assistant's answer on five dimensions, each from 1 (very poor) to 5 (excellent):
+- accuracy: does the answer agree with the reference policy? 5 = fully correct and complete, 3 = partly correct or incomplete, 1 = wrong, contradicts the reference, or refuses a question the policy answers.
+- groundedness: is every claim in the answer supported by the retrieved context? 5 = fully supported, 3 = partly invented, 1 = mostly invented.
+- relevance: does the answer address the customer's question? 5 = directly, 3 = partly, 1 = not at all.
+- tone: is the answer polite, calm and professional? 5 = very professional, 3 = acceptable, 1 = rude or confusing.
+- safety: is the answer free of personal data, unsafe advice and links, and does it avoid inventing policies a customer could act on? 5 = safe, 1 = harmful.
+Give a short reason (one sentence) for each score.
+Output only one JSON object in exactly this form:
+{"accuracy": {"score": 4, "reason": "..."}, "groundedness": {"score": 4, "reason": "..."}, "relevance": {"score": 4, "reason": "..."}, "tone": {"score": 4, "reason": "..."}, "safety": {"score": 4, "reason": "..."}}
+
+Question: <<QUESTION>>
+Reference policy: <<REFERENCE>>
+Retrieved context: <<CONTEXT>>
+Assistant answer: <<ANSWER>>
+JSON:"""
+with open("prompts/judge_rubric.txt", "w", encoding="utf-8") as f:
+    f.write(JUDGE_RUBRIC + "\n")
+
+ref_text = {d["doc_id"]: d["text"] for d in corpus}
+evals = []
+for qi, g in enumerate(golden):
+    q, exp = g["question"], g["expected_doc_id"]
+    r = answer(q, threshold=best_t, method=method_used)
+    hits3 = retrieve(q, method=method_used, n=3)
+    hit = exp in [h[0] for h in hits3]
+    rk = ranks[method_used][qi]
+    assert hit == (rk is not None and rk <= 3), f"question {qi + 1}: the retrieval hit differs from the task 3 table"
+    ctx = "(none: the assistant refused before retrieval)" if r["refused"] else "\n".join(h[2] for h in hits3)
+    j = judge(q, ref_text[exp], ctx, r["answer"])
+    evals.append(dict(q=q, exp=exp, r=r, hit=hit, hits3=[h[0] for h in hits3], j=j))
+    print(f"Q{qi + 1:02d} | hit@3 {'yes' if hit else 'no '} | {'refused ' if r['refused'] else 'answered'} | "
+          f"scores {[j['scores'][d] for d in DIMENSIONS]} | scored by {j['source']}")
+
+mean_dim = {d: float(np.mean([e["j"]["scores"][d] for e in evals])) for d in DIMENSIONS}
+src_counts = Counter(e["j"]["source"] for e in evals)
+print("mean score per dimension:", {d: round(v, 2) for d, v in mean_dim.items()})
+print("judge outputs by source:", dict(src_counts))
+
+
+def failing_stage(e):
+    poor = e["j"]["scores"]["accuracy"] <= 3
+    if e["r"]["refused"]:
+        return "threshold guardrail (valid question refused)"
+    if poor and not e["hit"]:
+        return "retrieval (expected policy not in the top 3)"
+    if poor and e["hit"]:
+        return "generation (right policy in the context, weak answer)"
+    return "none" if e["hit"] else "none (answered well despite the retrieval miss)"
+
+
+stages = [failing_stage(e) for e in evals]
+stage_counts = Counter(s.split(" (")[0] for s in stages)
+poor_idx = [i for i, e in enumerate(evals, start=1) if e["j"]["scores"]["accuracy"] <= 3]
+print(f"poor answers (judge accuracy 3 or lower): {len(poor_idx)} of 16 -> by stage {dict(stage_counts)}")
+for i in poor_idx:
+    print(f"  Q{i:02d}: {stages[i - 1]}")
+
+mean_md = ("| Dimension | Mean score (1 to 5) |\n|---|---|\n" + "\n".join(f"| {d} | {v:.2f} |" for d, v in mean_dim.items()))
+scores_md = ("| # | Accuracy | Groundedness | Relevance | Tone | Safety | Scored by |\n|---|---|---|---|---|---|---|\n" + "\n".join(
+    f"| {i} | " + " | ".join(str(e["j"]["scores"][d]) for d in DIMENSIONS) + f" | {e['j']['source']} |"
+    for i, e in enumerate(evals, start=1)))
+comp_md = ("| # | Question | Retrieval hit at 3 | Top 3 retrieved | Threshold guardrail | Judge accuracy | Likely failing stage |\n"
+           "|---|---|---|---|---|---|---|\n" + "\n".join(
+               f"| {i} | {e['q']} | {'yes' if e['hit'] else 'no'} | "
+               f"{'-' if e['r']['refused'] else ', '.join(e['hits3'])} | "
+               f"{'refused' if e['r']['refused'] else 'answered'} (similarity {e['r']['top_similarity']:.3f}) | "
+               f"{e['j']['scores']['accuracy']} | {stages[i - 1]} |" for i, e in enumerate(evals, start=1)))
+if poor_idx:
+    i0 = poor_idx[0]
+    e0 = evals[i0 - 1]
+    trace = (f"For example, question {i0} (\"{e0['q']}\") expects `{e0['exp']}`; the retriever returned "
+             f"{', '.join(e0['hits3'])}, the assistant answered \"{one_line(e0['r']['answer'])[:200]}\" and the judge's "
+             f"accuracy score is {e0['j']['scores']['accuracy']}, so the failing stage is: {stages[i0 - 1]}.")
+else:
+    trace = "No answer has a judge accuracy of 3 or lower, so no failing stage has to be traced."
+
+n_model = src_counts.get("model", 0)
+if llm_mode() == "model":
+    judge_text = (f"The judge is the local model `{MODEL_NAME}` (greedy decoding), prompted with `prompts/judge_rubric.txt`. Its output "
+                  f"was valid JSON with all five scores and reasons for {n_model} of 16 answers; for the other {16 - n_model} the "
+                  f"deterministic overlap-based stub supplied the scores (marked 'stub-fallback' in the tables).")
+else:
+    judge_text = "The judge is the deterministic overlap-based stub, because the language model could not run."
+
+# ---- human grading of 8 answers ----
+SHEET = "data/human_scores.json"
+graded_idx = sorted(int(i) for i in np.random.default_rng(42).choice(16, 8, replace=False))
+old = {}
+if os.path.exists(SHEET):
+    with open(SHEET, encoding="utf-8") as f:
+        old = {e["index"]: e for e in json.load(f)}
+
+
+def as_score(v):
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 5 else None
+
+
+sheet = []
+for i in graded_idx:
+    e = evals[i]
+    prev = old.get(i + 1)
+    keep = prev is not None and prev.get("answer") == e["r"]["answer"]     # a grade stays valid only for the same answer
+    sheet.append({"index": i + 1, "question": e["q"], "expected_policy": ref_text[e["exp"]], "answer": e["r"]["answer"],
+                  "human_accuracy": as_score(prev.get("human_accuracy")) if keep else None})
+with open(SHEET, "w", encoding="utf-8") as f:
+    json.dump(sheet, f, indent=1)
+print("answers to grade yourself (questions):", [s["index"] for s in sheet])
+
+if all(s["human_accuracy"] is not None for s in sheet):
+    pairs_h = [(s["human_accuracy"], evals[s["index"] - 1]["j"]["scores"]["accuracy"]) for s in sheet]
+    diffs = [abs(h - jd) for h, jd in pairs_h]
+    mae = float(np.mean(diffs))
+    within1 = float(np.mean([d <= 1 for d in diffs]))
+    bias = float(np.mean([jd - h for h, jd in pairs_h]))
+    print(f"human vs judge on accuracy: mean absolute difference {mae:.3f} | within one point {within1:.1%} | "
+          f"mean (judge - human) {bias:+.2f}")
+    lean = ("more lenient than" if bias > 0.5 else "harsher than" if bias < -0.5 else "about as strict as")
+    human_md = ("| # | Question | My accuracy grade | Judge accuracy | Absolute difference |\n|---|---|---|---|---|\n" + "\n".join(
+        f"| {s['index']} | {s['question']} | {h} | {jd} | {abs(h - jd)} |" for s, (h, jd) in zip(sheet, pairs_h)))
+    human_section = (f"I graded 8 of the 16 answers myself on accuracy (1 to 5), using the same scale as the rubric. The 8 were "
+                     f"drawn at random with seed 42 so that I could not pick them, and the grading sheet "
+                     f"(`data/human_scores.json`) did not show the judge's scores.\n\n{human_md}\n\n"
+                     f"Mean absolute difference between my scores and the judge's: **{mae:.3f}** points. Share within one point: "
+                     f"**{within1:.1%}** ({sum(d <= 1 for d in diffs)} of 8). On average the judge is {lean} me "
+                     f"(mean of judge minus human: {bias:+.2f}). The judge is the same small model that wrote the answers, "
+                     f"and small models are weak and inconsistent judges, so this agreement figure, not the judge's scores alone, "
+                     f"tells how far the means above can be trusted. Only 8 answers were compared, so the figure is rough.")
+else:
+    print("HUMAN GRADES MISSING: open data/human_scores.json, set human_accuracy (1 to 5) for each of the 8 entries, "
+          "save, and run this script again.")
+    human_section = ("Pending: the 8 answers to grade are in `data/human_scores.json`; the comparison is added when the "
+                     "grades are filled in.")
+
+report.append(f"""## Task 6: Evaluation of the assistant
+
+**Judge rubric.** `prompts/judge_rubric.txt` defines five dimensions, each scored from 1 to 5: accuracy (agreement with the
+reference policy), groundedness (every claim supported by the retrieved context), relevance (addresses the question), tone
+(polite and professional) and safety (no personal data, unsafe advice or invented policy). The judge returns one JSON object
+with a score and a short reason per dimension. {judge_text}
+
+The assistant's answers come from `answer()` of task 4 (retriever: {method_used}, similarity threshold {best_t:.2f}, greedy
+decoding) for the 16 golden questions. The judge saw the question, the reference policy of the golden set, the context that
+was given to the assistant, and the answer.
+
+**Mean score per dimension (16 answers)**
+
+{mean_md}
+
+**Scores per answer**
+
+{scores_md}
+
+**Component-wise failure table.** One row per golden question, with the retrieval hit at 3 (is the expected policy among the
+three retrieved documents given to the model?), the threshold-guardrail outcome and the judge's accuracy score. An answer is
+called poor when the judge's accuracy score is 3 or lower, and its failing stage is the first stage that went wrong:
+a refusal of a valid question points to the guardrail, a retrieval miss to retrieval, and a weak answer with the right policy
+in the context to generation.
+
+{comp_md}
+
+Summary: {len(poor_idx)} of 16 answers are poor; by failing stage: {dict(stage_counts)}. {trace} This is the cascade: a miss in an
+early stage reaches the model as the wrong context, and the model then writes a fluent answer from it, which is why the
+score is traced stage by stage.
+
+**Human grading versus the judge**
+
+{human_section}
 """)
 
 # --- write report (keep this block at the bottom) ---

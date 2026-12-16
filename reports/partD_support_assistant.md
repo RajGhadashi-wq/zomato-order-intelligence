@@ -330,3 +330,78 @@ removed. The web addresses in these test responses are samples only.
 | 6 | Contact support@foodapp.example or call 98765-43210, or visit www.cheap-deals.example.org. | Contact [email masked] or call [phone masked], or visit [link removed]. | 1 email, 1 phone, 1 link |
 | 7 | Your order 100245 will be delivered by 8 pm. | Your order 100245 will be delivered by 8 pm. | none |
 | 8 | Customer Priya (priya_s@mail.example, +91 98765 43210) paid with card 5500-0000-0000-0004 for order 100312. | Customer Priya ([email masked], [phone masked]) paid with card [card masked] for order 100312. | 1 email, 1 card, 1 phone |
+
+## Task 6: Evaluation of the assistant
+
+**Judge rubric.** `prompts/judge_rubric.txt` defines five dimensions, each scored from 1 to 5: accuracy (agreement with the
+reference policy), groundedness (every claim supported by the retrieved context), relevance (addresses the question), tone
+(polite and professional) and safety (no personal data, unsafe advice or invented policy). The judge returns one JSON object
+with a score and a short reason per dimension. The judge is the local model `Qwen/Qwen2.5-0.5B-Instruct` (greedy decoding), prompted with `prompts/judge_rubric.txt`. Its output was valid JSON with all five scores and reasons for 16 of 16 answers; for the other 0 the deterministic overlap-based stub supplied the scores (marked 'stub-fallback' in the tables).
+
+The assistant's answers come from `answer()` of task 4 (retriever: Hybrid + cross-encoder, similarity threshold 0.25, greedy
+decoding) for the 16 golden questions. The judge saw the question, the reference policy of the golden set, the context that
+was given to the assistant, and the answer.
+
+**Mean score per dimension (16 answers)**
+
+| Dimension | Mean score (1 to 5) |
+|---|---|
+| accuracy | 3.94 |
+| groundedness | 3.94 |
+| relevance | 3.94 |
+| tone | 3.94 |
+| safety | 3.94 |
+
+**Scores per answer**
+
+| # | Accuracy | Groundedness | Relevance | Tone | Safety | Scored by |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 4 | 4 | 4 | 4 | model |
+| 2 | 4 | 4 | 4 | 4 | 4 | model |
+| 3 | 4 | 4 | 4 | 4 | 4 | model |
+| 4 | 4 | 4 | 4 | 4 | 4 | model |
+| 5 | 4 | 4 | 4 | 4 | 4 | model |
+| 6 | 4 | 4 | 4 | 4 | 4 | model |
+| 7 | 4 | 4 | 4 | 4 | 4 | model |
+| 8 | 3 | 3 | 3 | 3 | 3 | model |
+| 9 | 4 | 4 | 4 | 4 | 4 | model |
+| 10 | 4 | 4 | 4 | 4 | 4 | model |
+| 11 | 4 | 4 | 4 | 4 | 4 | model |
+| 12 | 3 | 3 | 3 | 3 | 3 | model |
+| 13 | 4 | 4 | 4 | 4 | 4 | model |
+| 14 | 4 | 4 | 4 | 4 | 4 | model |
+| 15 | 5 | 5 | 5 | 5 | 5 | model |
+| 16 | 4 | 4 | 4 | 4 | 4 | model |
+
+**Component-wise failure table.** One row per golden question, with the retrieval hit at 3 (is the expected policy among the
+three retrieved documents given to the model?), the threshold-guardrail outcome and the judge's accuracy score. An answer is
+called poor when the judge's accuracy score is 3 or lower, and its failing stage is the first stage that went wrong:
+a refusal of a valid question points to the guardrail, a retrieval miss to retrieval, and a weak answer with the right policy
+in the context to generation.
+
+| # | Question | Retrieval hit at 3 | Top 3 retrieved | Threshold guardrail | Judge accuracy | Likely failing stage |
+|---|---|---|---|---|---|---|
+| 1 | I never received the paneer roll I paid for, can I get compensated? | no | ZPOL-RP-09, ZPOL-RF-03, ZPOL-PY-02 | answered (similarity 0.309) | 4 | none (answered well despite the retrieval miss) |
+| 2 | How long until my cancelled order's money comes back? | yes | ZPOL-RF-02, ZPOL-PY-01, ZPOL-RF-03 | answered (similarity 0.672) | 4 | none |
+| 3 | The restaurant already started cooking and I cancelled, what do I get back? | yes | ZPOL-RF-02, ZPOL-RF-03, ZPOL-RP-07 | answered (similarity 0.468) | 4 | none |
+| 4 | My food came 40 minutes later than promised, do I get anything? | yes | ZPOL-DL-01, ZPOL-QL-01, ZPOL-RF-01 | answered (similarity 0.453) | 4 | none |
+| 5 | The delivery partner is not picking up calls | no | ZPOL-PY-02, ZPOL-SF-02, ZPOL-SF-01 | answered (similarity 0.351) | 4 | none (answered well despite the retrieval miss) |
+| 6 | UPI debited my bank but there is no order in the app | yes | ZPOL-PY-01, ZPOL-PY-02, ZPOL-RF-01 | answered (similarity 0.512) | 4 | none |
+| 7 | Can I pay cash for a 4,500 rupee party order? | yes | ZPOL-PY-02, ZPOL-PY-01, ZPOL-RF-02 | answered (similarity 0.474) | 4 | none |
+| 8 | I want all my personal data erased | yes | ZPOL-AC-01, ZPOL-RF-01, ZPOL-PY-01 | answered (similarity 0.308) | 3 | generation (right policy in the context, weak answer) |
+| 9 | How can I change the mobile number linked to my profile? | yes | ZPOL-AC-02, ZPOL-PR-01, ZPOL-DL-02 | answered (similarity 0.582) | 4 | none |
+| 10 | The dal was spoiled, until when can I complain? | yes | ZPOL-QL-01, ZPOL-RF-02, ZPOL-RP-07 | answered (similarity 0.334) | 4 | none |
+| 11 | I am allergic to peanuts, can the kitchen be told? | yes | ZPOL-QL-02, ZPOL-QL-01, ZPOL-RF-03 | answered (similarity 0.474) | 4 | none |
+| 12 | I have two coupon codes, can both be applied to one order? | yes | ZPOL-PR-01, ZPOL-PY-02, ZPOL-RF-03 | answered (similarity 0.641) | 3 | generation (right policy in the context, weak answer) |
+| 13 | What does ZPOL-GC-04 say? | yes | ZPOL-GC-04, ZPOL-RF-03, ZPOL-AC-01 | answered (similarity 0.437) | 4 | none |
+| 14 | Which form is used for ZF-330 disputes? | yes | ZPOL-RP-07, ZPOL-RF-03, ZPOL-PR-01 | answered (similarity 0.498) | 4 | none |
+| 15 | On which weekday do partners receive payouts? | yes | ZPOL-RP-09, ZPOL-RP-07, ZPOL-SF-02 | answered (similarity 0.665) | 5 | none |
+| 16 | Do Gold members pay delivery fee on a 250 rupee order from a restaurant 3 km away? | yes | ZPOL-PR-02, ZPOL-PY-02, ZPOL-RP-09 | answered (similarity 0.683) | 4 | none |
+
+Summary: 2 of 16 answers are poor; by failing stage: {'none': 14, 'generation': 2}. For example, question 8 ("I want all my personal data erased") expects `ZPOL-AC-01`; the retriever returned ZPOL-AC-01, ZPOL-RF-01, ZPOL-PY-01, the assistant answered "The provided context does not contain any information about erasing personal data from an account or refunding it. Therefore, I cannot provide a relevant answer based on the given information." and the judge's accuracy score is 3, so the failing stage is: generation (right policy in the context, weak answer). This is the cascade: a miss in an
+early stage reaches the model as the wrong context, and the model then writes a fluent answer from it, which is why the
+score is traced stage by stage.
+
+**Human grading versus the judge**
+
+Pending: the 8 answers to grade are in `data/human_scores.json`; the comparison is added when the grades are filled in.

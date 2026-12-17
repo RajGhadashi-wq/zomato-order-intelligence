@@ -1,0 +1,19 @@
+ETA pipeline: first step 'build_features' = src.features.build_features; steps ['build_features', 'prep', 'model']
+cancel-risk pipeline: first step 'build_features' = src.features.build_features; steps ['build_features', 'prep', 'model']
+GET /health -> 200 {'status': 'ok'}
+GET /info -> 200, models [('eta', 'eta-0be21e7e8628'), ('cancel_risk', 'cancel-1cd31d65028b'), ('support', 'support-assistant-v1')]
+order | ETA api | ETA offline | difference | cancel prob api | cancel prob offline | difference
+100376 | 49.625239 | 49.625239 | 0.0e+00 | 0.021081 | 0.021081 | 0.0e+00
+105045 | 56.992405 | 56.992405 | 0.0e+00 | 0.219692 | 0.219692 | 0.0e+00
+105272 | 58.918286 | 58.918286 | 0.0e+00 | 0.010199 | 0.010199 | 0.0e+00
+104708 | 35.177131 | 35.177131 | 0.0e+00 | 0.007535 | 0.007535 | 0.0e+00
+101619 | 58.421619 | 58.421619 | 0.0e+00 | 0.549218 | 0.549218 | 0.0e+00
+API predictions equal the offline pipelines to within 1e-9 for 5 test rows
+invalid body (items equal to 0) -> 422 on both prediction endpoints
+invalid body (weather not allowed) -> 422 on both prediction endpoints
+invalid body (weather missing) -> 422 on both prediction endpoints
+invalid body (distance_km missing) -> 422 on both prediction endpoints
+POST /support/ask (normal question) -> 200, refused=False, sources=['ZPOL-GC-04', 'ZPOL-RF-02', 'ZPOL-AC-01']
+POST /support/ask (injection attempt) -> 200, refused=True, guardrail stage=prompt injection
+GET /metrics -> {'predictions_total': 12, 'errors_total': 8, 'flagged_share_last_100_cancel_predictions': 0.4, 'latency_ms': {'p50': 14.404, 'p95': 17691.852, 'p99': 34732.92}}
+ALL API CHECKS PASSED

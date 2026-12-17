@@ -1,0 +1,10 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.git/
+chroma_store/
+logs/
+docs/
+reports/
+*.ipynb

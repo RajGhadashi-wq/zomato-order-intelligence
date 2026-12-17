@@ -1,0 +1,6 @@
+﻿$ docker build -t order-intelligence .
+'docker' is not recognized as an internal or external command,
+operable program or batch file.
+$ docker run -d --name oi -p 8000:8000 order-intelligence
+$ curl http://localhost:8000/health
+{"status":"ok"}

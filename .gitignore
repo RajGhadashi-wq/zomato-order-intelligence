@@ -1,6 +1,10 @@
 .venv/
+venv/
 __pycache__/
+*.pyc
 chroma_store/
 logs/predictions.jsonl
 logs/llm_cache.json
+logs/train_all_zero.csv
+docs/docker_build_full.txt
 *.ipynb

@@ -1,0 +1,16 @@
+release gates | train file data/train.csv | test file data/test.csv
+[PASS] data-quality gate
+    PASS  cancelled is a binary target with both classes (values found: [0, 1])
+    PASS  minority-class share 0.0654 is at least 0.05
+    PASS  no missing values after the pipeline's imputation (0 found)
+    PASS  feature count 31 equals the expected 31
+[PASS] model gate
+    PASS  ETA test RMSE 4.915 is 66.7% better than the baseline 14.750 (required: 30%)
+    PASS  cancel-risk probabilities contain no NaN (0 found)
+    PASS  cancel-risk PR-AUC 0.3272 is at least 2 x the positive rate 0.0656 = 0.1313
+[PASS] output gate
+    PASS  cancel-risk labels are only 0 or 1 (values found: [0, 1])
+    PASS  all 2392 ETA predictions are positive (minimum 19.01 minutes)
+RELEASE ALLOWED: all gates passed
+note: the 5 percent minority-share floor is a parameter because the gate exists to catch a broken or collapsed target, not to forbid naturally rare events such as fraud, where a share below 5 percent is normal; for such an event the floor is relaxed deliberately and documented, and the model gate relies on precision-recall metrics instead.
+exit status: 0

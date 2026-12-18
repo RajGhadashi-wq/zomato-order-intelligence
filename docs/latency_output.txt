@@ -1,0 +1,7 @@
+Latency of 200 simulated requests (milliseconds, after 5 warm-up calls per endpoint)
+measurement | P50 | P95 | P99 | mean
+All 200 requests, end to end | 10.8 | 12.0 | 12.6 | 10.8
+/predict/eta (100), end to end | 10.8 | 11.9 | 12.4 | 10.8
+/predict/cancel-risk (100), end to end | 10.8 | 12.1 | 12.6 | 10.8
+recorded inside the service (model time only) | 7.743 | 8.593 | 8.968 | -
+metrics snapshot: {"predictions_total": 200, "errors_total": 4, "flagged_share_last_100_cancel_predictions": 0.07, "latency_ms": {"p50": 7.743, "p95": 8.593, "p99": 8.968}, "latency_histogram_ms": {"<= 5 ms": 0, "<= 10 ms": 200, "<= 25 ms": 0, "<= 50 ms": 0, "<= 100 ms": 0, "<= 250 ms": 0, "<= 500 ms": 0, "<= 1000 ms": 0, "> 1000 ms": 0}}
